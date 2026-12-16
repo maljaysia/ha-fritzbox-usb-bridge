@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FRITZ!Box USB Bridge</title>
+<style>
+  :root {
+    --bg: #fafafa; --card: #fff; --text: #212121; --muted: #616161; --line: #e0e0e0;
+    --primary: #03a9f4; --primary-text: #fff; --ok: #2e7d32; --ok-bg: #e8f5e9; --warn: #8d6e00;
+    --warn-bg: #fff8e1; --err: #c62828; --err-bg: #ffebee; --idle-bg: #eceff1; --code-bg: #f5f5f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111; --card: #1c1c1c; --text: #e1e1e1; --muted: #9e9e9e; --line: #333;
+      --ok: #81c784; --ok-bg: #1b2e1c; --warn: #ffd54f; --warn-bg: #2e2914; --err: #ef9a9a;
+      --err-bg: #331c1c; --idle-bg: #262a2d; --code-bg: #262626;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 22px; font-weight: 500; margin: 0 0 4px; }
+  h2 { font-size: 16px; font-weight: 500; margin: 0 0 12px; }
+  .sub { color: var(--muted); margin: 0 0 24px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px;
+          margin-bottom: 12px; }
+  .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .grow { flex: 1; min-width: 0; }
+  .title { font-size: 15px; font-weight: 500; }
+  .muted { color: var(--muted); }
+  .small { font-size: 12px; }
+  .chip { display: inline-block; padding: 2px 10px; border-radius: 12px; font-size: 12px; font-weight: 500;
+          white-space: nowrap; }
+  .chip.ok { background: var(--ok-bg); color: var(--ok); }
+  .chip.warn { background: var(--warn-bg); color: var(--warn); }
+  .chip.err { background: var(--err-bg); color: var(--err); }
+  .chip.idle { background: var(--idle-bg); color: var(--muted); }
+  .hint { background: var(--code-bg); border-radius: 8px; padding: 8px 12px; margin-top: 10px; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+  button { font: inherit; border-radius: 8px; padding: 7px 16px; cursor: pointer; border: 1px solid var(--line);
+           background: var(--card); color: var(--text); }
+  button.primary { background: var(--primary); border-color: var(--primary); color: var(--primary-text); }
+  button.danger { color: var(--err); }
+  button:disabled { opacity: .5; cursor: default; }
+  .steps > .card { position: relative; }
+  .step-n { display: inline-flex; width: 22px; height: 22px; border-radius: 50%; background: var(--primary);
+            color: var(--primary-text); font-size: 12px; align-items: center; justify-content: center;
+            margin-right: 8px; }
+  label.opt { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--line);
+              border-radius: 8px; margin-bottom: 8px; cursor: pointer; }
+  label.opt.disabled { opacity: .55; cursor: default; }
+  label.opt input { margin-top: 3px; }
+  input[type=text], input[type=password], select { font: inherit; padding: 7px 10px; border-radius: 8px;
+           border: 1px solid var(--line); background: var(--card); color: var(--text); width: 100%; }
+  .field { margin-bottom: 12px; }
+  .field > span { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0 12px; }
+  details summary { cursor: pointer; color: var(--muted); margin: 4px 0 12px; }
+  .banner { border-radius: 8px; padding: 10px 14px; margin-bottom: 12px; }
+  .banner.err { background: var(--err-bg); color: var(--err); }
+  .banner.ok { background: var(--ok-bg); color: var(--ok); }
+  .empty { text-align: center; padding: 28px 16px; color: var(--muted); }
+  a { color: var(--primary); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .dev-name { font-size: 16px; font-weight: 500; }
+  .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 20px; margin: 14px 0 6px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; overflow-wrap: anywhere; }
+  .problem { border-radius: 8px; padding: 8px 12px; margin-top: 12px; background: var(--warn-bg); color: var(--warn); }
+  .problem.err { background: var(--err-bg); color: var(--err); }
+  button.small { padding: 1px 8px; font-size: 12px; margin-left: 8px; vertical-align: 1px; }
+  button.link { border: none; background: none; padding: 4px 6px; }
+  .card-foot { display: flex; gap: 12px; align-items: flex-start; }
+  .card-foot details { flex: 1; min-width: 0; }
+  .card-foot details summary { margin: 4px 0; }
+  .card-foot details .hint { margin-top: 4px; }
+  @media (max-width: 520px) {
+    .kv { grid-template-columns: minmax(0, 1fr); gap: 0; }
+    .kv dt { margin-top: 8px; font-size: 12px; }
+  }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>FRITZ!Box USB Bridge</h1>
+  <p class="sub">USB devices plugged into your FRITZ!Box, served to Home Assistant apps.</p>
+
+  <div id="msg"></div>
+
+  <section id="list">
+    <div class="row" style="margin-bottom:12px">
+      <h2 class="grow" style="margin:0">Devices</h2>
+      <button class="primary" id="add-btn">Add a device</button>
+    </div>
+    <div id="devices"><div class="card empty">Loading…</div></div>
+  </section>
+
+  <section id="wizard" class="steps" hidden>
+    <div class="row" style="margin-bottom:12px">
+      <h2 class="grow" style="margin:0">Add a device</h2>
+      <button id="cancel-btn">Cancel</button>
+    </div>
+
+    <div class="card" id="step-box">
+      <div class="title"><span class="step-n">1</span>Which FRITZ!Box is the device plugged into?</div>
+      <div id="box-options" style="margin-top:12px"></div>
+      <div id="msg-box"></div>
+      <div class="row">
+        <button class="primary" id="scan-btn">Show its devices</button>
+        <span class="muted small">Needs <i>USB-Fernanschluss</i> and <i>Andere (z. B. Scanner)</i> switched on.</span>
+      </div>
+    </div>
+
+    <div class="card" id="step-device" hidden>
+      <div class="title"><span class="step-n">2</span>Which device?</div>
+      <div id="device-options" style="margin-top:12px"></div>
+    </div>
+
+    <div class="card" id="step-app" hidden>
+      <div class="title"><span class="step-n">3</span>Which app uses it?</div>
+      <div class="field" style="margin-top:12px">
+        <select id="app"></select>
+      </div>
+      <p class="muted small" id="app-note"></p>
+
+      <div id="login" hidden>
+        <div class="title" style="margin:16px 0 4px">FRITZ!Box login</div>
+        <p class="muted small" style="margin-top:0">A FRITZ!Box user with the right <i>FRITZ!Box Einstellungen</i>,
+          ideally one just for this app, without internet access. With the FRITZ!Box two-factor authentication
+          switched on, this login can't change security-sensitive settings.</p>
+        <div class="grid">
+          <label class="field"><span>Username</span><input type="text" id="username" autocomplete="off"></label>
+          <label class="field"><span>Password</span><input type="password" id="password" autocomplete="new-password"></label>
+        </div>
+      </div>
+
+      <details id="advanced">
+        <summary>Advanced settings</summary>
+        <div class="grid">
+          <label class="field"><span>Name</span><input type="text" id="f-name"></label>
+          <label class="field"><span>Served on (address:port)</span><input type="text" id="f-listen"></label>
+          <label class="field"><span>Baud rate</span><input type="text" id="f-baud"></label>
+          <label class="field"><span>Driver</span>
+            <select id="f-driver"><option value="">auto</option><option>cdc-acm</option><option>cp210x</option><option>raw</option></select></label>
+          <label class="field"><span>DTR/RTS at start</span>
+            <select id="f-lines"><option value="">auto</option><option>on</option><option>off</option></select></label>
+          <label class="field"><span>Queued reads</span><input type="text" id="f-depth"></label>
+        </div>
+        <p class="muted small" style="margin-top:0">Leave a field empty to use the value shown in grey.</p>
+      </details>
+
+      <div class="hint" id="preview-hint" hidden></div>
+      <div id="msg-app" style="margin-top:14px"></div>
+      <div class="row">
+        <button class="primary" id="save-btn">Add device</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+// open: which devices' "How to connect" sections the user opened or closed (kept across refreshes).
+const state = { data: null, box: null, scan: null, pick: null, busy: false, open: {} };
+
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (v === true) el.setAttribute(k, "");
+    else if (v !== false && v != null) el.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
+  return el;
+}
+
+async function api(path, body) {
+  const opts = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" },
+                                           body: JSON.stringify(body) };
+  const r = await fetch(path, opts);
+  let data = {};
+  try { data = await r.json(); } catch (e) { /* not JSON */ }
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+// Show a message in a slot: "msg" (top of the page), "msg-box" (step 1) or "msg-app" (step 3).
+function message(kind, text, where = "msg") {
+  for (const id of ["msg", "msg-box", "msg-app"]) $(id).replaceChildren();
+  if (!text) return;
+  const banner = h("div", { class: `banner ${kind}` }, text);
+  $(where).replaceChildren(banner);
+  banner.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+// Turn "… tcp://172.30.32.1:6639." into text with the address in <code>.
+function withCode(text) {
+  const parts = text.split(/((?:tcp:\/\/|socket:\/\/)?\d+\.\d+\.\d+\.\d+:\d+)/);
+  return parts.map((p, i) => (i % 2 ? h("code", {}, p) : p));
+}
+
+function product(d) {
+  return [d.manufacturer, d.name].filter(Boolean).join(" ") || "Unknown device";
+}
+
+function statusChip(d) {
+  if (d.error) return h("span", { class: "chip err" }, "Not running");
+  if (d.ready && d.client) return h("span", { class: "chip ok" }, "Working");
+  if (d.ready) return h("span", { class: "chip warn" }, "Waiting for the app");
+  if (d.waiting) return h("span", { class: "chip idle" }, "Waiting for the device");
+  return h("span", { class: "chip idle" }, "Connecting…");
+}
+
+function renderDevices() {
+  const list = $("devices");
+  const devs = state.data.devices;
+  if (!devs.length) {
+    cards.clear();
+    list.replaceChildren(h("div", { class: "card empty" },
+      "No devices yet. Plug a USB device into your FRITZ!Box, then choose ", h("b", {}, "Add a device"), "."));
+    return;
+  }
+  // Rebuild a card only when what it shows changes; otherwise update its live line in place, so the
+  // refresh every few seconds doesn't take away focus, a text selection or a click on its way.
+  const els = devs.map((d) => {
+    const sig = JSON.stringify([d.name, d.box, d.vidpid, d.serial, d.listen, d.restart_app, d.app_name, d.address,
+                                d.hint, d.offered && product(d.offered), d.error, d.ready, d.client, d.waiting]);
+    let c = cards.get(d.name);
+    if (c && c.sig === sig) {
+      c.conn.replaceChildren(connection(d));
+    } else {
+      c = { sig, ...deviceCard(d) };
+      cards.set(d.name, c);
+    }
+    return c.el;
+  });
+  for (const name of [...cards.keys()]) if (!devs.some((d) => d.name === name)) cards.delete(name);
+  const kids = [...list.children];
+  if (els.length !== kids.length || els.some((el, i) => kids[i] !== el)) list.replaceChildren(...els);
+}
+
+const cards = new Map();  // device name -> {sig, el, conn}: the rendered cards
+
+function duration(s) {
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} min`;
+  const hrs = Math.floor(m / 60);
+  if (hrs < 48) return `${hrs} h ${m % 60} min`;
+  return `${Math.floor(hrs / 24)} days`;
+}
+
+async function copy(text, btn) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (e) {  // the clipboard API can be blocked inside Home Assistant's frame
+    const t = h("textarea", { style: "position:fixed;opacity:0" }, text);
+    document.body.append(t);
+    t.select();
+    document.execCommand("copy");
+    t.remove();
+  }
+  btn.textContent = "Copied";
+  setTimeout(() => { btn.textContent = "Copy"; }, 1500);
+}
+
+function connection(d) {
+  if (!d.ready) return h("span", { class: "muted" }, "not connected");
+  const parts = [`connected for ${duration(d.up_for || 0)}`];
+  if (d.rtt_ms != null) parts.push(`${d.rtt_ms} ms round trip to the FRITZ!Box`);
+  if (d.framing === "hdlc" || d.framing === "zwave") {
+    const kind = d.framing === "hdlc" ? "Spinel" : "Z-Wave";
+    parts.push(`${d.frames_ok} ${kind} frames, ${d.frames_bad} broken`);
+  } else if (d.framing === null) {
+    parts.push("frame format not recognized yet");
+  }
+  if (d.restarts) parts.push(`recovered ${d.restarts}×`);
+  if (d.app_starts) parts.push(`app started again ${d.app_starts}×`);
+  return parts.join(" · ");
+}
+
+function deviceCard(d) {
+  const product_ = d.offered ? product(d.offered) : "";
+  const problem = d.error || (!d.ready && d.waiting) || "";
+  const app = d.restart_app
+    ? [h("a", { href: `/config/app/${encodeURIComponent(d.restart_app)}/info`, target: "_top" }, d.app_name || d.restart_app),
+       h("span", { class: "muted" }, " · started again if it crashes while the device is away")]
+    : [h("span", { class: "muted" }, "Home Assistant itself, or a program outside it")];
+  const copyBtn = h("button", { class: "small", title: "Copy the address" }, "Copy");
+  copyBtn.addEventListener("click", () => copy(d.address, copyBtn));
+  const usb = [`USB ${d.vidpid}`, d.serial ? `serial ${d.serial}` : null, `on FRITZ!Box ${d.box}`];
+
+  // Setup help: open by itself while the device waits for its app, unless the user closed it.
+  // A click is recorded rather than "toggle", which also fires for the automatic opening.
+  const summary = h("summary", {}, "How to connect the app");
+  const how = h("details", {}, summary, h("div", { class: "hint small" }, withCode(d.hint)));
+  how.open = d.name in state.open ? state.open[d.name] : Boolean(d.ready && !d.client);
+  summary.addEventListener("click", () => { state.open[d.name] = !how.open; });
+
+  const conn = h("dd", {}, connection(d));
+  const el = h("div", { class: "card" },
+    h("div", { class: "row", style: "align-items:flex-start" },
+      h("div", { class: "grow", style: "flex-basis:200px" },
+        h("div", { class: "dev-name" }, d.name),
+        product_ ? h("div", { class: "muted" }, product_) : null),
+      statusChip(d)),
+    problem ? h("div", { class: `problem small${d.error ? " err" : ""}` }, problem) : null,
+    h("dl", { class: "kv" },
+      h("dt", {}, "App"), h("dd", {}, app),
+      h("dt", {}, "Address"), h("dd", {}, h("code", {}, d.address), copyBtn),
+      h("dt", {}, "Device"), h("dd", {}, usb.filter(Boolean).join(" · ")),
+      h("dt", {}, "Connection"), conn),
+    h("div", { class: "card-foot" },
+      how,
+      h("button", { class: "link danger", onclick: () => removeDevice(d.name) }, "Remove")));
+  return { el, conn };
+}
+
+async function refresh() {
+  try {
+    state.data = await api("api/state");
+    renderDevices();
+  } catch (e) {
+    $("devices").replaceChildren(h("div", { class: "card empty" }, `Cannot load the devices: ${e.message}`));
+  }
+}
+
+async function removeDevice(name) {
+  if (!confirm(`Remove the device "${name}"? The app that uses it loses its connection.`)) return;
+  try {
+    await api("api/remove", { name });
+    message("ok", `Removed ${name}.`);
+    await refresh();
+  } catch (e) { message("err", e.message); }
+}
+
+// ---------- add wizard ----------
+function openWizard() {
+  message("", "");
+  state.scan = state.pick = null;
+  $("list").hidden = true;
+  $("wizard").hidden = false;
+  $("step-device").hidden = $("step-app").hidden = true;
+  const boxes = state.data.boxes;
+  const opts = boxes.map((b, i) => h("label", { class: "opt" },
+    h("input", { type: "radio", name: "box", value: b, checked: i === 0 }),
+    h("div", {}, h("div", {}, `FRITZ!Box ${b}`),
+      h("div", { class: "muted small" }, `already used for ${state.data.devices.filter((d) => d.box === b).map((d) => d.name).join(", ")}`))));
+  const other = h("input", { type: "text", id: "box-other", placeholder: "192.168.178.1",
+                             onfocus: () => { document.querySelector("input[name=box][value='']").checked = true; } });
+  opts.push(h("label", { class: "opt" },
+    h("input", { type: "radio", name: "box", value: "", checked: !boxes.length }),
+    h("div", { class: "grow" }, h("div", { style: "margin-bottom:6px" }, boxes.length ? "Another FRITZ!Box" : "FRITZ!Box address"),
+      other)));
+  $("box-options").replaceChildren(...opts);
+  if (!boxes.length) other.value = "192.168.178.1";
+}
+
+function closeWizard() {
+  $("wizard").hidden = true;
+  $("list").hidden = false;
+}
+
+function chosenBox() {
+  const r = document.querySelector("input[name=box]:checked");
+  return r && r.value ? r.value : ($("box-other").value || "").trim();
+}
+
+async function scan() {
+  const box = chosenBox();
+  message("", "");
+  $("step-app").hidden = true;
+  $("scan-btn").disabled = true;
+  $("scan-btn").textContent = "Asking the FRITZ!Box…";
+  try {
+    state.scan = await api("api/scan", { box });
+    state.box = box;
+    renderScan();
+  } catch (e) {
+    message("err", e.message, "msg-box");
+    $("step-device").hidden = true;
+  } finally {
+    $("scan-btn").disabled = false;
+    $("scan-btn").textContent = "Show its devices";
+  }
+}
+
+function renderScan() {
+  const devs = state.scan.devices;
+  const step = $("step-device");
+  step.hidden = false;
+  if (!devs.length) {
+    $("device-options").replaceChildren(
+      h("p", { class: "muted" }, "This FRITZ!Box offers no USB devices. Check that the device is plugged in, " +
+        "and that ", h("i", {}, "Andere (z. B. Scanner)"), " is switched on under ",
+        h("i", {}, "Heimnetz → USB / Speicher → USB-Fernanschluss"), "."),
+      h("button", { onclick: scan }, "Search again"));
+    return;
+  }
+  $("device-options").replaceChildren(...devs.map((d, i) => {
+    let note, cls = "idle", disabled = false;
+    if (d.configured) { note = `already added as ${d.configured}`; disabled = true; }
+    else if (d.status === "0") { note = "free"; cls = "ok"; }
+    else if (d.ours) { note = "held by this Home Assistant"; cls = "warn"; }
+    else { note = `in use by ${d.client_ip || "another computer"}; it is taken over`; cls = "warn"; }
+    return h("label", { class: "opt" + (disabled ? " disabled" : "") },
+      h("input", { type: "radio", name: "dev", value: i, disabled, onchange: () => pickDevice(d) }),
+      h("div", { class: "grow" },
+        h("div", {}, product(d)),
+        h("div", { class: "muted small" }, d.vidpid + (d.serial ? ` · serial ${d.serial}` : ""))),
+      h("span", { class: `chip ${cls}` }, note));
+  }));
+}
+
+function pickDevice(d) {
+  state.pick = d;
+  const sel = $("app");
+  const apps = state.data.apps;
+  const known = apps.filter((a) => state.data.presets.includes(a.slug));
+  const rest = apps.filter((a) => !state.data.presets.includes(a.slug));
+  const opt = (a) => h("option", { value: a.slug }, a.name);
+  sel.replaceChildren(
+    ...(known.length ? [h("optgroup", { label: "Set up automatically" }, known.map(opt))] : []),
+    ...(rest.length ? [h("optgroup", { label: "Other apps" }, rest.map(opt))] : []),
+    h("option", { value: "" }, "Home Assistant itself, or a program outside Home Assistant"));
+  // Preselect by device type: an ESP32 radio is most likely Thread, a Silicon Labs bridge Z-Wave.
+  const guess = d.vidpid.startsWith("303a:") ? "core_openthread_border_router"
+              : d.vidpid.startsWith("10c4:") ? "core_zwave_js" : null;
+  if (guess && apps.some((a) => a.slug === guess)) sel.value = guess;
+  $("login").hidden = state.scan.has_login;
+  for (const id of ["f-name", "f-listen", "f-baud", "f-driver", "f-lines", "f-depth"]) $(id).value = "";
+  $("step-app").hidden = false;
+  preview();
+}
+
+function formBody() {
+  const d = state.pick;
+  return {
+    box: state.box, vidpid: d.vidpid, serial: d.serial, product: product(d), app: $("app").value,
+    name: $("f-name").value.trim(), listen: $("f-listen").value.trim(), baud: $("f-baud").value.trim(),
+    driver: $("f-driver").value, lines: $("f-lines").value, depth: $("f-depth").value.trim(),
+  };
+}
+
+async function preview() {
+  const app = $("app").value;
+  $("app-note").textContent = app
+    ? "If this app crashes while the device is away, for example during a FRITZ!Box restart, the bridge starts it again."
+    : "";
+  try {
+    const p = await api("api/preview", formBody());
+    const d = p.device;
+    $("f-name").placeholder = d.name;
+    $("f-listen").placeholder = d.listen;
+    $("f-baud").placeholder = d.baud ? String(d.baud) : "auto (by chip)";
+    $("f-depth").placeholder = "64";
+    const hint = $("preview-hint");
+    hint.hidden = false;
+    hint.replaceChildren(h("b", {}, "Afterwards: "), ...withCode(p.hint));
+    message("", "");
+  } catch (e) {
+    message("err", e.message, "msg-app");
+  }
+}
+
+async function save() {
+  if (state.busy) return;
+  const body = formBody();
+  if (!$("login").hidden) {
+    body.username = $("username").value.trim();
+    body.password = $("password").value;
+  }
+  state.busy = true;
+  $("save-btn").disabled = true;
+  $("save-btn").textContent = body.username ? "Checking the login…" : "Saving…";
+  try {
+    const r = await api("api/add", body);
+    $("password").value = "";
+    closeWizard();
+    message("ok", [`Added ${r.device.name}. `, ...withCode(r.hint)]);
+    await refresh();
+  } catch (e) {
+    message("err", e.message, "msg-app");
+  } finally {
+    state.busy = false;
+    $("save-btn").disabled = false;
+    $("save-btn").textContent = "Add device";
+  }
+}
+
+$("add-btn").addEventListener("click", openWizard);
+$("cancel-btn").addEventListener("click", () => { message("", ""); closeWizard(); });
+$("scan-btn").addEventListener("click", scan);
+$("app").addEventListener("change", preview);
+for (const id of ["f-name", "f-listen", "f-baud", "f-driver", "f-lines", "f-depth"]) $(id).addEventListener("change", preview);
+$("save-btn").addEventListener("click", save);
+
+refresh();
+setInterval(() => { if (!$("list").hidden) refresh(); }, 5000);
+</script>
+</body>
+</html>

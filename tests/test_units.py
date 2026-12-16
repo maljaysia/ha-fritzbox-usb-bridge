@@ -6,6 +6,7 @@ import http.server
 import json
 import logging
 import os
+import random
 import socketserver
 import sys
 import tempfile
@@ -19,6 +20,7 @@ import aura_proto as P  # noqa: E402
 import fake_aura_box as F  # noqa: E402
 import run  # noqa: E402
 import supervisor_api  # noqa: E402
+import webui  # noqa: E402
 
 logging.getLogger("aura-bridge").addHandler(logging.NullHandler())  # keep test output clean
 
@@ -84,6 +86,53 @@ class Hdlc(unittest.TestCase):
         raw = bytearray(P.hdlc_encode(b"\x81\x02\x02"))
         raw[2] ^= 0x01
         self.assertEqual(P.HdlcDecoder().feed(bytes(raw))[0][1], False)
+
+
+class AutoSettings(unittest.TestCase):
+    """framing auto and the per-driver baud default."""
+
+    def setUp(self):
+        self._ip = B.local_ip_towards
+        B.local_ip_towards = lambda host: "127.0.0.1"      # no network in unit tests
+
+    def tearDown(self):
+        B.local_ip_towards = self._ip
+
+    def bridge(self, *extra):
+        return B.Bridge(B.build_parser().parse_args(["--box", "127.0.0.1", *extra]), ("user", "pw"))
+
+    def test_spinel_is_detected_despite_log_text(self):
+        b = self.bridge()
+        frames = b"".join(P.hdlc_encode(P.spinel_get(i + 1, P.SPINEL_PROP_NCP_VERSION)) for i in range(4))
+        b.check_stream(b"ESP-ROM:esp32c6-20220919\r\nload:0x40800000\r\n" + frames)
+        self.assertEqual(b.framing, "hdlc")
+        b.check_stream(P.hdlc_encode(b"\x81\x02\x02"))      # counted once detected
+        self.assertEqual(b.stats["frames_ok"], 1)
+
+    def test_zwave_is_detected(self):
+        b = self.bridge()
+        for _ in range(3):
+            b.check_stream(b"\x06" + P.zwave_frame(0x15, b"Z-Wave 7.17\x00\x07", P.ZW_RESPONSE))
+        self.assertEqual(b.framing, "zwave")
+
+    def test_unknown_format_turns_the_check_off(self):
+        for seed in range(5):
+            b = self.bridge()
+            rnd = random.Random(seed)
+            for _ in range(B.DETECT_BYTES // 4096 + 1):
+                b.check_stream(bytes(rnd.getrandbits(8) for _ in range(4096)))
+            self.assertEqual(b.framing, "none", f"seed {seed}")
+
+    def test_configured_framing_is_kept(self):
+        self.assertEqual(self.bridge("--framing", "zwave").framing, "zwave")
+
+    def test_baud_defaults_by_driver(self):
+        b = self.bridge()
+        b.layout = B.choose_layout(0x303A, F.ESP_CFG)
+        self.assertEqual(b.baud, B.BAUD_CDC)
+        b.layout = B.choose_layout(0x10C4, F.CP_CFG)
+        self.assertEqual(b.baud, B.BAUD_UART)
+        self.assertEqual(self.bridge("--baud", "9600").baud, 9600)
 
 
 class Keeper(unittest.TestCase):
@@ -231,6 +280,67 @@ class AppOptions(unittest.TestCase):
         self.assertEqual((a.restart_app, a.serial, a.listen), ("core_openthread_border_router", "", "127.0.0.1:6638"))
         self.assertTrue(run.SLUG.match("core_zwave_js") and run.SLUG.match("a0d7b954_vscode"))
         self.assertFalse(run.SLUG.match("core zwave") or run.SLUG.match("../x"))
+
+
+class WebDefaults(unittest.TestCase):
+    """What the web UI fills in when the user only picks a box, a device and an app."""
+
+    def ui(self, devices=(), busy=()):
+        mgr = type("Mgr", (), {"devices": list(devices)})()
+        return webui.WebUI(mgr, "172.30.32.1", 8099, api=object(), own_slug="local_aura_bridge",
+                           port_check=lambda host, port: port not in busy)
+
+    def test_presets(self):
+        ui = self.ui()
+        t = ui.build({"box": "192.168.178.1", "vidpid": "303A:1001", "serial": "S1",
+                      "app": "core_openthread_border_router"})
+        self.assertEqual(t, {"name": "thread", "box": "192.168.178.1", "vidpid": "303a:1001",
+                             "listen": "127.0.0.1:6638", "serial": "S1",
+                             "restart_app": "core_openthread_border_router"})
+        z = ui.build({"box": "192.168.178.1", "vidpid": "10c4:ea60", "app": "core_zwave_js"})
+        self.assertEqual((z["name"], z["listen"], z["baud"]), ("zwave", "172.30.32.1:6638", 115200))
+        self.assertIn("tcp://172.30.32.1:6638", webui.hint_for(z))
+
+    def test_names_and_ports_do_not_clash(self):
+        ui = self.ui(devices=[{"name": "thread", "listen": "127.0.0.1:6638"}], busy={6639})
+        t = ui.build({"box": "fritz.box", "vidpid": "303a:1001", "app": "core_openthread_border_router"})
+        self.assertEqual((t["name"], t["listen"]), ("thread-2", "127.0.0.1:6640"))
+
+    def test_other_program(self):
+        d = self.ui().build({"box": "fritz.box", "vidpid": "1a86:7523", "product": "QinHeng USB Serial"})
+        self.assertEqual((d["name"], d["listen"]), ("qinheng-usb-serial", "172.30.32.1:6638"))
+        self.assertNotIn("restart_app", d)
+        self.assertNotIn("baud", d)  # left to the bridge: by chip
+
+    def test_refused(self):
+        ui = self.ui()
+        for body in ({"box": "fritz.box", "vidpid": "303a"},
+                     {"box": "fritz.box; rm", "vidpid": "303a:1001"},
+                     {"box": "fritz.box", "vidpid": "303a:1001", "app": "local_aura_bridge"},
+                     {"box": "fritz.box", "vidpid": "303a:1001", "driver": "usb-storage"},
+                     {"box": "fritz.box", "vidpid": "303a:1001", "baud": "fast"}):
+            with self.assertRaises(webui.HttpError, msg=body):
+                ui.build(body)
+
+    def test_saved_fields_follow_the_schema(self):
+        # The web UI saves entries in schema order; a field missing from FIELDS would be dropped.
+        import re
+        cfg = os.path.join(os.path.dirname(os.path.abspath(webui.__file__)), "config.yaml")
+        with open(cfg, encoding="utf-8") as f:
+            schema = f.read().split("\nschema:\n", 1)[1]
+        block = schema.split("\n  devices:\n", 1)[1].split("\n  verbose:")[0]
+        keys = tuple(re.findall(r"^\s+(?:- )?([a-z_]+):", block, re.M))
+        self.assertEqual(webui.FIELDS, keys)
+
+    def test_readable_errors(self):
+        import socket
+        import urllib.error
+        self.assertEqual(webui.why(urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))),
+                         "Connection refused")
+        self.assertEqual(webui.why(urllib.error.URLError(socket.timeout("timed out"))), "timed out")
+        with urllib.error.HTTPError("u", 404, "Not Found", {}, None) as e:
+            self.assertEqual(webui.why(e), "HTTP 404 Not Found")
+        self.assertEqual(webui.why(RuntimeError("login failed (block time 4 s)")), "login failed (block time 4 s)")
 
 
 if __name__ == "__main__":

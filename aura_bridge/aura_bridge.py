@@ -30,7 +30,7 @@ import struct
 import sys
 import time
 import urllib.request
-from collections import Counter
+from collections import Counter, deque
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import aura_proto as P  # noqa: E402
@@ -51,6 +51,9 @@ TAG_CTRL = 0xD000
 IN_ERR_WINDOW, IN_ERR_MAX = 10.0, 20   # bulk IN errors tolerated (e.g. across a chip reset) before failing
 TAG_IN_BASE, TAG_IN_SPAN = 0x4000, 0x4000
 TAG_OUT_BASE, TAG_OUT_SPAN = 0x0001, 0x3FFF
+BAUD_CDC, BAUD_UART = 460800, 115200       # defaults: CDC (e.g. a Thread RCP) and UART bridges (e.g. Z-Wave)
+DETECT_FRAMES, DETECT_BYTES = 3, 65536     # framing auto: valid frames needed, bytes before giving up
+FRAMINGS = {"hdlc": "Spinel/HDLC (Thread radio)", "zwave": "Z-Wave Serial API"}
 
 
 async def blocking(fn, *args, **kw):
@@ -64,6 +67,29 @@ def local_ip_towards(host):
         return s.getsockname()[0]
     finally:
         s.close()
+
+
+def offered_devices(aura):
+    """The USB devices a box offers (no login needed), as dicts: handle, vid, pid, vidpid, serial, name,
+    manufacturer, status ("0" free, else in use), client_ip (who uses it)."""
+    out = []
+    for d in aura.devices():
+        hw = d.get("NewHardwareId", "").split(";")
+        try:
+            vid, pid = int(hw[0], 16), int(hw[1], 16)
+        except (ValueError, IndexError):
+            continue
+        out.append({"handle": d.get("NewDeviceHandle"), "vid": vid, "pid": pid, "vidpid": f"{vid:04x}:{pid:04x}",
+                    "serial": d.get("NewSerialNumber") or "", "name": d.get("NewName") or "",
+                    "manufacturer": d.get("NewManufacturer") or "", "status": d.get("NewStatus") or "0",
+                    "client_ip": d.get("NewClientIP") or ""})
+    return out
+
+
+def describe_device(d):
+    """'10c4:ea60 serial 207b… (Silicon Labs CP2102N USB to UART Bridge Controller)'"""
+    label = " ".join(x for x in (d.get("manufacturer"), d.get("name")) if x)
+    return f"{d['vidpid']}{' serial ' + d['serial'] if d.get('serial') else ''}{f' ({label})' if label else ''}"
 
 
 def tune_socket(sock):
@@ -299,9 +325,11 @@ class Bridge:
         self.in_low = None          # lowest in_posted seen after a completion (per stats interval)
         self.layout = None
         self.max_ctrl = 255
+        self.framing = None if a.framing == "auto" else a.framing   # effective framing (auto: once detected)
         self.decoder = self.new_decoder()
         self.stats = Counter()
-        self.rtt = []
+        self.rtt = []                   # health round trips (ms) of the current stats interval
+        self.rtt_recent = deque(maxlen=10)  # the latest ones, for the web UI
         self.last_restart = 0.0
         self.foreign_since = None
         self.stop = asyncio.Event()
@@ -309,24 +337,24 @@ class Bridge:
         self.dtr = self.rts = False     # CDC line state we last set (pyserial-style per-line updates)
         self.in_errors = []             # monotonic times of recent bulk IN errors
         self.waiting_for = None         # why we can't connect (logged once, then every 10 min), or None
+        self.waiting_msg = None         # the same, as text for the web UI
         self.waiting_since = self.waiting_logged = 0.0
+        self.offered = None             # what the box reports for our device: name, manufacturer, serial
         self.ready_since = self.client_gone = 0.0
         self.keeper = AppKeeper(a.restart_app, self.log) if a.restart_app else None
 
     # ---------- control plane (blocking helpers, run in an executor) ----------
     def find_device(self):
-        """(handle, status, client_ip) of the configured device, or None if not offered."""
-        for d in self.aura_anon.devices():
-            hw = d.get("NewHardwareId", "").split(";")
-            try:
-                vid, pid = int(hw[0], 16), int(hw[1], 16)
-            except (ValueError, IndexError):
+        """(handle, status, client_ip) of the configured device, or None if not offered.
+        self.last_offered keeps the whole list (see offered_devices) for the 'not offered' message."""
+        self.last_offered = offered_devices(self.aura_anon)
+        for d in self.last_offered:
+            if (d["vid"], d["pid"]) != (self.vid, self.pid):
                 continue
-            if (vid, pid) != (self.vid, self.pid):
+            if self.a.serial and d["serial"] != self.a.serial:
                 continue
-            if self.a.serial and d.get("NewSerialNumber") != self.a.serial:
-                continue
-            return d.get("NewDeviceHandle"), d.get("NewStatus"), d.get("NewClientIP") or ""
+            self.offered = {k: d[k] for k in ("name", "manufacturer", "serial")}
+            return d["handle"], d["status"], d["client_ip"]
         return None
 
     def upnp_alive(self):
@@ -359,25 +387,56 @@ class Bridge:
         self.in_posted += 1
 
     def new_decoder(self):
-        return {"hdlc": P.HdlcDecoder, "zwave": P.ZwaveDecoder}.get(self.a.framing, lambda: None)()
+        if self.framing is None:        # auto, not detected yet: try both until one sees valid frames
+            self.detect = {k: (P.HdlcDecoder() if k == "hdlc" else P.ZwaveDecoder()) for k in FRAMINGS}
+            self.detect_ok, self.detect_bad, self.detect_bytes = Counter(), Counter(), 0
+            return None
+        return {"hdlc": P.HdlcDecoder, "zwave": P.ZwaveDecoder}.get(self.framing, lambda: None)()
+
+    @staticmethod
+    def frames(kind, dec, data):
+        """Feed a decoder; returns [(kind, ok, raw)] with kind 'frame', 'ack', 'nak', 'can' or 'junk'."""
+        if kind == "hdlc":
+            if len(dec.buf) > 8192:      # no flag for a long time (raw text): don't grow without bound
+                dec.buf.clear()
+            return [("frame", ok, body) for body, ok in dec.feed(data)]
+        return dec.feed(data)
+
+    def detect_framing(self, data):
+        """framing auto: the first format with DETECT_FRAMES valid frames wins, if it is clearly ahead of the
+        other format and has more valid than invalid frames. A Z-Wave checksum is one byte, so random data
+        passes it now and then; but then far more frames fail it."""
+        self.detect_bytes += len(data)
+        for kind, dec in self.detect.items():
+            for k, ok, _ in self.frames(kind, dec, data):
+                if k == "frame":
+                    (self.detect_ok if ok else self.detect_bad)[kind] += 1
+        for kind in FRAMINGS:
+            other = max((self.detect_ok[k] for k in FRAMINGS if k != kind), default=0)
+            n = self.detect_ok[kind]
+            if n >= max(DETECT_FRAMES, 4 * other) and n > self.detect_bad[kind]:
+                self.framing = kind
+                self.decoder = self.new_decoder()
+                self.log.info("framing detected: %s", FRAMINGS[kind])
+                return
+        if self.detect_bytes > DETECT_BYTES:
+            self.framing = "none"
+            self.log.info("framing: no known frame format in the first %d bytes; frame check off", self.detect_bytes)
 
     def check_stream(self, data):
         """Passive framing check of the device->host stream; counts frames the host will reject."""
+        if self.framing is None:
+            self.detect_framing(data)
+            return
         dec = self.decoder
         if dec is None:
             return
-        if self.a.framing == "hdlc":
-            if len(dec.buf) > 8192:      # no flag for a long time (raw text): don't grow without bound
-                dec.buf.clear()
-            items = [("frame", ok, body) for body, ok in dec.feed(data)]
-        else:
-            items = dec.feed(data)
-        for kind, ok, raw in items:
+        for kind, ok, raw in self.frames(self.framing, dec, data):
             if kind == "frame":
                 self.stats["frames_ok" if ok else "frames_bad"] += 1
                 if not ok and self.stats["frames_bad_logged"] < 20:
                     self.stats["frames_bad_logged"] += 1
-                    self.log.info("bad %s frame from device: %d bytes, head %s", self.a.framing, len(raw), raw[:16].hex())
+                    self.log.info("bad %s frame from device: %d bytes, head %s", self.framing, len(raw), raw[:16].hex())
             else:
                 self.stats[kind] += len(raw) if kind == "junk" else 1
 
@@ -464,9 +523,11 @@ class Bridge:
         except asyncio.TimeoutError:
             pass
 
-    def note_waiting(self, key, msg):
-        """Log why we can't connect: once, then every 10 minutes while the reason stays the same."""
+    def note_waiting(self, key, msg, shown=None):
+        """Log why we can't connect: once, then every 10 minutes while the reason stays the same.
+        shown: the same for the web UI, in plain words (default: msg)."""
         now = time.monotonic()
+        self.waiting_msg = shown or msg
         if self.waiting_for != key:
             self.waiting_for, self.waiting_since, self.waiting_logged = key, now, now
             self.log.warning("%s; polling", msg)
@@ -482,15 +543,25 @@ class Bridge:
                 await self.restart_aura(f"aurad not answering SOAP ({e.__class__.__name__})")
             else:
                 self.note_waiting("box", f"box {self.a.box}: USB-Fernanschluss not answering ({e.__class__.__name__}): "
-                                         "switched off, or the box is unreachable")
+                                         "switched off, or the box is unreachable",
+                                  f"The FRITZ!Box {self.a.box} doesn't answer. Check that it is reachable and that "
+                                  "USB-Fernanschluss is switched on.")
             return
         if info is None:
+            others = "; ".join(describe_device(d) for d in self.last_offered) or "nothing"
+            names = ", ".join(" ".join(filter(None, (d["manufacturer"], d["name"]))) or d["vidpid"]
+                              for d in self.last_offered)
             self.note_waiting("device", f"device {self.vid:04x}:{self.pid:04x}"
-                                        f"{' serial ' + self.a.serial if self.a.serial else ''} not offered by the box {self.a.box}")
+                                        f"{' serial ' + self.a.serial if self.a.serial else ''} not offered by the box "
+                                        f"{self.a.box} (it offers: {others})",
+                              "The FRITZ!Box doesn't offer this device. Check that it is plugged in and that "
+                              "“Andere (z. B. Scanner)” is switched on under USB-Fernanschluss. "
+                              + (f"The box offers: {names}." if names else "The box offers no device right now."))
             return
         if self.waiting_for is not None:
             self.log.info("device offered by the box (waited %.0fs)", time.monotonic() - self.waiting_since)
             self.waiting_for = None
+        self.waiting_msg = None
         self.handle, status, client_ip = info
         if status != "0":
             if client_ip == self.our_ip:
@@ -503,6 +574,9 @@ class Bridge:
                     self.foreign_since = None
                     await self.restart_aura(f"device held by {client_ip or '?'} for {held:.0f}s")
                 else:
+                    who = f"another computer ({client_ip})" if client_ip else "another computer"
+                    self.waiting_msg = (f"The device is in use by {who}. The bridge takes it over in "
+                                        f"{self.a.steal_after - held:.0f} s.")
                     self.log.info("device in use by %s (status %s); waiting", client_ip or "?", status)
             return
         self.foreign_since = None
@@ -538,9 +612,10 @@ class Bridge:
                 self.post_in()
             self.ready = True
             self.ready_since = time.monotonic()
+            self.rtt_recent.clear()
             self.stats["sessions"] += 1
             self.log.info("session up: handle %s, device id %d, max_out %d, from %s, %d baud, dtr=%d rts=%d",
-                          self.handle, ack["id"], self.max_out, self.our_ip, self.a.baud, self.dtr, self.rts)
+                          self.handle, ack["id"], self.max_out, self.our_ip, self.baud, self.dtr, self.rts)
             await self.monitor(link)
             clean = self.stop.is_set() and not link.down.done()
         except (RuntimeError, ValueError) as e:
@@ -573,7 +648,9 @@ class Bridge:
                 return
             except LinkDown:
                 return
-            self.rtt.append((time.monotonic() - t0) * 1000)
+            ms = (time.monotonic() - t0) * 1000
+            self.rtt.append(ms)
+            self.rtt_recent.append(ms)
             if self.out_pending and time.monotonic() - min(self.out_pending.values()) > self.a.health_timeout:
                 link.fail("bulk OUT not completing")
                 return
@@ -626,6 +703,24 @@ class Bridge:
         self.log.debug("configuration descriptor (%d of %d bytes): %s", len(cfg), total, cfg.hex())
         return choose_layout(self.vid, cfg, self.a.driver)
 
+    @property
+    def baud(self):
+        """--baud, or the default for the driver: CDC devices (Thread RCPs) 460800, UART bridges 115200."""
+        if self.a.baud:
+            return self.a.baud
+        return BAUD_CDC if self.layout is not None and self.layout.driver == CDC_ACM else BAUD_UART
+
+    def status(self):
+        """Snapshot for the web UI (no secrets)."""
+        st = self.stats
+        return {"ready": self.ready, "client": self.client is not None, "waiting": self.waiting_msg,
+                "offered": self.offered, "driver": self.layout.driver if self.layout else None,
+                "baud": self.baud if self.layout else None, "framing": self.framing,
+                "frames_ok": st["frames_ok"], "frames_bad": st["frames_bad"], "rx": st["rx"], "tx": st["tx"],
+                "sessions": st["sessions"], "restarts": st["restarts"], "app_starts": st["app_starts"],
+                "up_for": round(time.monotonic() - self.ready_since) if self.ready else None,
+                "rtt_ms": round(statistics.median(self.rtt_recent)) if self.rtt_recent else None}
+
     def want_lines(self):
         """DTR/RTS state for session start. auto: asserted for cp210x (as Linux does on open), left alone
         for cdc-acm (an ESP32's USB-Serial/JTAG turns DTR/RTS changes into chip resets)."""
@@ -636,12 +731,12 @@ class Bridge:
     async def line_setup(self, link):
         L, ifc = self.layout, self.layout.ctrl_if
         if L.driver == CDC_ACM:
-            line = struct.pack("<IBBB", self.a.baud, 0, 0, 8)
+            line = struct.pack("<IBBB", self.baud, 0, 0, 8)
             await self.ctrl(link, 0x21, 0x20, 0, ifc, data=line, what="SET_LINE_CODING")
         elif L.driver == CP210X:
             # Linux cp210x_open(): enable the UART, then termios (baud, 8N1, no flow control), then DTR/RTS.
             await self.ctrl(link, 0x41, CP_IFC_ENABLE, 1, ifc, what="IFC_ENABLE")
-            await self.ctrl(link, 0x41, CP_SET_BAUDRATE, 0, ifc, data=struct.pack("<I", self.a.baud), what="SET_BAUDRATE")
+            await self.ctrl(link, 0x41, CP_SET_BAUDRATE, 0, ifc, data=struct.pack("<I", self.baud), what="SET_BAUDRATE")
             await self.ctrl(link, 0x41, CP_SET_LINE_CTL, CP_LINE_8N1, ifc, what="SET_LINE_CTL")
             flow = await self.ctrl(link, 0xC1, CP_GET_FLOW, 0, ifc, 16, what="GET_FLOW")
             if len(flow) != 16:
@@ -774,9 +869,11 @@ class Bridge:
             low, self.in_low = self.in_low, None
             st = self.stats
             framing = ""
-            if self.a.framing != "none":
-                framing = f" {self.a.framing} ok={st['frames_ok']} bad={st['frames_bad']}"
-                if self.a.framing == "zwave":
+            if self.framing is None:
+                framing = " framing ?"
+            elif self.framing != "none":
+                framing = f" {self.framing} ok={st['frames_ok']} bad={st['frames_bad']}"
+                if self.framing == "zwave":
                     framing += f" nak={st['nak']} can={st['can']} junk={st['junk']}"
             if self.keeper is not None:
                 framing += f" app_starts={st['app_starts']}"
@@ -877,13 +974,16 @@ def build_parser():
     ap.add_argument("--serial", default="", help="match the device serial number too")
     ap.add_argument("--driver", choices=DRIVERS, default="auto",
                     help="auto: cdc-acm if the device has a CDC data interface, cp210x for Silicon Labs, else raw")
-    ap.add_argument("--baud", type=int, default=460800)
+    ap.add_argument("--baud", type=int, default=0,
+                    help=f"line speed; default {BAUD_CDC} for cdc-acm (ignored by native USB devices such as the "
+                         f"ESP32 USB-Serial/JTAG), {BAUD_UART} for UART bridges such as the CP210x")
     ap.add_argument("--lines", choices=("auto", "on", "off"), default="auto",
                     help="DTR/RTS at session start; auto: on for cp210x, untouched for cdc-acm")
     ap.add_argument("--dtr", dest="lines", action="store_const", const="on",
                     help="same as --lines on (asserting them reboots an ESP32-C6)")
-    ap.add_argument("--framing", choices=("hdlc", "zwave", "none"), default="hdlc",
-                    help="passive check of the device's output: hdlc (Spinel), zwave (Serial API) or none")
+    ap.add_argument("--framing", choices=("auto", "hdlc", "zwave", "none"), default="auto",
+                    help="passive check of the device's output: hdlc (Spinel), zwave (Serial API), none, or auto "
+                         "(detected from the first frames)")
     ap.add_argument("--depth", type=int, default=64,
                     help="bulk IN requests kept queued on the box; every short packet from the device completes "
                          "one, and an ESP32 USB-Serial-JTAG drops bytes when the queue runs dry for ~50 ms")

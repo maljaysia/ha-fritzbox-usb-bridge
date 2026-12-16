@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Web UI (Home Assistant ingress): see the devices, add one from the list a FRITZ!Box offers, remove one.
+
+A small HTTP/1.1 server on asyncio streams, so the app needs no extra packages. Inside Home Assistant it
+listens on the app's ingress port and accepts only the Supervisor's ingress proxy, which has already
+checked that the user is a Home Assistant administrator. JSON API, all relative to the page:
+
+  GET  api/state            configured devices with live status, known boxes, installed apps
+  POST api/scan             {box}: the USB devices this box offers
+  POST api/preview          {box, vidpid, serial, product, app, ...}: the device entry that adding would save
+  POST api/add              the same, plus username/password for a box without a configured device
+  POST api/remove           {name}
+
+POST bodies must be application/json: a cross-site form can't send that without a CORS preflight.
+"""
+import asyncio
+import errno
+import json
+import logging
+import os
+import re
+import socket
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import aura_bridge as B  # noqa: E402
+import fritz_web  # noqa: E402
+from aura_soap import Aura  # noqa: E402
+
+log = logging.getLogger("aura-bridge.web")
+HTML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webui.html")
+BOX = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
+FIRST_PORT = 6638
+# Saved entries keep the order of the schema in config.yaml, as the Configuration tab shows them.
+FIELDS = ("name", "box", "vidpid", "listen", "restart_app", "serial", "username", "password",
+          "driver", "baud", "lines", "framing", "depth")
+REASONS = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
+           413: "Payload Too Large", 415: "Unsupported Media Type", 500: "Internal Server Error"}
+
+# Apps the bridge knows how to set up. Only tested combinations; any other app gets the generic setup.
+PRESETS = {
+    "core_openthread_border_router": {
+        "label": "OpenThread Border Router", "name": "thread", "host": "127.0.0.1", "address": "{listen}",
+        "hint": "In the OpenThread Border Router app, set network_device to {listen}. If the app also asks "
+                "for a device, pick any: network_device takes precedence."},
+    "core_zwave_js": {
+        "label": "Z-Wave JS", "name": "zwave", "host": "172.30.32.1", "baud": 115200, "address": "tcp://{listen}",
+        "hint": "In the Z-Wave JS app, leave device empty and set socket to tcp://{listen}."},
+}
+GENERIC = {"host": "172.30.32.1", "address": "tcp://{listen}",
+           "hint": "Set the program's serial port to tcp://{listen} (some programs write it as socket://{listen})."}
+
+
+def why(e):
+    """A short, readable reason for a network error: "Connection refused", "timed out", "HTTP 404"."""
+    while getattr(e, "reason", None) is not None and isinstance(e.reason, BaseException):
+        e = e.reason  # urllib wraps the socket error
+    if isinstance(getattr(e, "code", None), int):  # urllib.error.HTTPError
+        return f"HTTP {e.code} {getattr(e, 'reason', '')}".strip()
+    if isinstance(e, OSError) and e.strerror:
+        return e.strerror
+    if isinstance(e, (TimeoutError, socket.timeout)):
+        return "timed out"
+    text = str(getattr(e, "reason", None) or e).strip()
+    return text[:160] or e.__class__.__name__
+
+
+class HttpError(Exception):
+    def __init__(self, status, msg):
+        super().__init__(msg)
+        self.status = status
+
+
+class BadRequest(Exception):
+    """Not an HTTP request we can answer: close the connection."""
+
+
+def check_login(box, user, password):
+    """Why this login can't be used for the bridge, or None. Checks AURA SOAP (connect) and the web API
+    (the automatic recovery); changes nothing."""
+    try:
+        Aura(box, (user, password), timeout=10).call("ConnectDevice", NewDeviceHandle="31337")
+    except RuntimeError as e:
+        if "HTTP 401" in str(e) or "HTTP 403" in str(e):
+            return ("The FRITZ!Box refused the login. Check the username and the password, and that the user "
+                    "has the right “FRITZ!Box Einstellungen”.")
+    except OSError as e:
+        return f"The FRITZ!Box did not answer ({why(e)})."
+    web = fritz_web.FritzWeb(box, user, password)
+    try:
+        web.login()
+        web.get_aura()
+    except Exception as e:  # noqa: BLE001 - any failure means the recovery can't work
+        return ("The login works for USB-Fernanschluss, but not for the FRITZ!Box web interface, which the "
+                f"automatic recovery needs ({why(e)}).")
+    finally:
+        try:
+            web.logout()
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+def port_free(host, port):
+    """False only if something already listens there; an address this host lacks doesn't make a port busy."""
+    with socket.socket() as s:
+        try:
+            s.bind((host, port))
+        except OSError as e:
+            return e.errno != errno.EADDRINUSE
+        return True
+
+
+def slugify(text, fallback="device"):
+    s = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")[:24].strip("-")
+    return s or fallback
+
+
+def hint_for(d, key="hint"):
+    """What to set in the app that uses device d (key "hint"), or the address as that app takes it ("address")."""
+    return (PRESETS.get(d.get("restart_app") or "") or GENERIC)[key].format(listen=d.get("listen", ""))
+
+
+class WebUI:
+    def __init__(self, mgr, host, port, allowed=None, api=None, own_slug=None, login_check=check_login,
+                 port_check=port_free):
+        self.mgr, self.host, self.port, self.allowed = mgr, host, port, allowed
+        self.api, self.own_slug = api, own_slug
+        self.login_check, self.port_check = login_check, port_check
+        self.apps, self.apps_at = [], 0.0
+        self.server = None
+
+    async def start(self):
+        self.server = await asyncio.start_server(self.handle, self.host, self.port)
+        log.info("web UI on %s:%d", self.host, self.port)
+
+    def close(self):
+        if self.server is not None:
+            self.server.close()
+
+    # ---------- HTTP ----------
+    async def handle(self, reader, writer):
+        try:
+            peer = writer.get_extra_info("peername")
+            if self.allowed is not None and (not peer or peer[0] not in self.allowed):
+                return
+            try:
+                method, path, headers, body = await self.read_request(reader)
+                ctype, data = await self.route(method, path, headers, body)
+                status = 200
+            except HttpError as e:
+                status, ctype, data = e.status, "application/json", json.dumps({"error": str(e)}).encode()
+            except Exception as e:  # noqa: BLE001 - report, keep serving
+                log.exception("web UI request failed")
+                status, ctype = 500, "application/json"
+                data = json.dumps({"error": f"{e.__class__.__name__}: {e}"}).encode()
+            head = (f"HTTP/1.1 {status} {REASONS.get(status, 'Error')}\r\nContent-Type: {ctype}\r\n"
+                    f"Content-Length: {len(data)}\r\nCache-Control: no-store\r\n"
+                    "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+            writer.write(head.encode() + data)
+            await writer.drain()
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, OSError, BadRequest):
+            pass            # client gone, or not HTTP: just close
+        finally:
+            writer.close()
+
+    @staticmethod
+    async def read_request(reader):
+        """(method, path, headers, body) of one request."""
+        parts = (await asyncio.wait_for(reader.readline(), 10)).decode("latin-1").split()
+        if len(parts) != 3:
+            raise BadRequest()
+        headers = {}
+        while True:
+            h = await asyncio.wait_for(reader.readline(), 10)
+            if h in (b"\r\n", b"\n", b""):
+                break
+            k, _, v = h.decode("latin-1").partition(":")
+            headers[k.strip().lower()] = v.strip()
+        try:
+            n = int(headers.get("content-length") or 0)
+        except ValueError:
+            raise BadRequest() from None
+        if n > 65536 or n < 0:
+            raise HttpError(413, "request too large")
+        body = await asyncio.wait_for(reader.readexactly(n), 10) if n else b""
+        return parts[0], parts[1].split("?", 1)[0], headers, body
+
+    async def route(self, method, path, headers, body):
+        if path in ("/", "/index.html"):
+            if method != "GET":
+                raise HttpError(405, "GET only")
+            with open(HTML, "rb") as f:
+                return "text/html; charset=utf-8", f.read()
+        routes = {"/api/state": ("GET", self.api_state), "/api/scan": ("POST", self.api_scan),
+                  "/api/preview": ("POST", self.api_preview), "/api/add": ("POST", self.api_add),
+                  "/api/remove": ("POST", self.api_remove)}
+        if path not in routes:
+            raise HttpError(404, "not found")
+        want, fn = routes[path]
+        if method != want:
+            raise HttpError(405, f"{want} only")
+        args = []
+        if want == "POST":
+            if not headers.get("content-type", "").startswith("application/json"):
+                raise HttpError(415, "expected application/json")
+            try:
+                args.append(json.loads(body or b"{}"))
+            except ValueError:
+                raise HttpError(400, "invalid JSON") from None
+            if not isinstance(args[0], dict):
+                raise HttpError(400, "expected a JSON object")
+        return "application/json", json.dumps(await fn(*args)).encode()
+
+    # ---------- API ----------
+    async def installed_apps(self):
+        if self.api is None:    # outside Home Assistant (development): offer the presets
+            return [{"slug": s, "name": p["label"], "state": "started"} for s, p in PRESETS.items()]
+        if time.monotonic() - self.apps_at > 60:
+            try:
+                apps = await B.blocking(self.api.installed_apps)
+                self.apps = sorted((a for a in apps if a.get("slug") != self.own_slug),
+                                   key=lambda a: (a["slug"] not in PRESETS, (a.get("name") or "").lower()))
+                self.apps_at = time.monotonic()
+            except Exception as e:  # noqa: BLE001 - the list is a convenience
+                log.warning("cannot list installed apps: %s", e)
+        return self.apps
+
+    async def api_state(self):
+        apps = await self.installed_apps()
+        names = {s: p["label"] for s, p in PRESETS.items()} | {a["slug"]: a["name"] for a in apps}
+        devices = self.mgr.status()
+        for d in devices:
+            d["app_name"] = names.get(d.get("restart_app") or "", d.get("restart_app") or "")
+            d["hint"] = hint_for(d)
+            d["address"] = hint_for(d, "address")
+        boxes = []
+        for d in self.mgr.devices:
+            if d.get("box") and d["box"] not in boxes:
+                boxes.append(d["box"])
+        return {"devices": devices, "boxes": boxes, "apps": apps, "presets": sorted(PRESETS)}
+
+    @staticmethod
+    def box_arg(body):
+        box = (body.get("box") or "").strip()
+        if not BOX.match(box):
+            raise HttpError(400, "Enter the FRITZ!Box address, for example 192.168.178.1.")
+        return box
+
+    async def api_scan(self, body):
+        box = self.box_arg(body)
+        try:
+            offered = await B.blocking(B.offered_devices, Aura(box, timeout=5))
+        except (RuntimeError, OSError) as e:
+            raise HttpError(400, f"No answer from USB-Fernanschluss on {box} ({why(e)}). Check the "
+                                 "address, and that USB-Fernanschluss is switched on.") from None
+        try:
+            ours = await B.blocking(B.local_ip_towards, box)
+        except OSError:
+            ours = ""
+        configured = {(d.get("box"), d.get("vidpid"), d.get("serial") or ""): d["name"] for d in self.mgr.devices}
+        loose = {(d.get("box"), d.get("vidpid")): d["name"] for d in self.mgr.devices if not d.get("serial")}
+        out = []
+        for d in offered:
+            name = configured.get((box, d["vidpid"], d["serial"])) or loose.get((box, d["vidpid"]))
+            out.append({k: d[k] for k in ("vidpid", "serial", "name", "manufacturer", "status", "client_ip")}
+                       | {"configured": name, "ours": d["client_ip"] == ours})
+        return {"box": box, "devices": out, "has_login": self.mgr.login_for(box) is not None}
+
+    def build(self, body):
+        """The device entry for an add request, with defaults filled in (password included)."""
+        box = self.box_arg(body)
+        vidpid = (body.get("vidpid") or "").lower()
+        if not re.match(r"^[0-9a-f]{4}:[0-9a-f]{4}$", vidpid):
+            raise HttpError(400, "Choose a device.")
+        app = body.get("app") or ""
+        if app and (not re.match(r"^[a-z0-9_]{1,64}$", app) or app == self.own_slug):
+            raise HttpError(400, "Choose the app from the list.")
+        preset = PRESETS.get(app) or GENERIC
+        taken = {d.get("name") for d in self.mgr.devices}
+        name = (body.get("name") or "").strip()
+        if not name:
+            base = preset.get("name") or slugify(body.get("product"))
+            name, i = base, 2
+            while name in taken:
+                name = f"{base[:21]}-{i}"
+                i += 1
+        listen = (body.get("listen") or "").strip()
+        if not listen:
+            # 172.30.32.1 exists only inside Home Assistant; outside, serve on localhost.
+            host = preset["host"] if self.api is not None else "127.0.0.1"
+            used = {d.get("listen", "").rpartition(":")[2] for d in self.mgr.devices} | {str(self.port)}
+            port = next((p for p in range(FIRST_PORT, FIRST_PORT + 200)
+                         if str(p) not in used and self.port_check(host, p)), None)
+            if port is None:
+                raise HttpError(400, "No free port found; enter an address under Advanced settings.")
+            listen = f"{host}:{port}"
+        d = {"name": name, "box": box, "vidpid": vidpid, "listen": listen}
+        if body.get("serial"):
+            d["serial"] = str(body["serial"])
+        if app:
+            d["restart_app"] = app
+        baud = body.get("baud") or preset.get("baud")
+        if baud:
+            try:
+                d["baud"] = int(baud)
+            except (TypeError, ValueError):
+                raise HttpError(400, "baud must be a number, for example 115200") from None
+        for k, allowed in (("driver", B.DRIVERS), ("lines", ("auto", "on", "off"))):
+            if body.get(k) and body[k] != "auto":
+                if body[k] not in allowed:
+                    raise HttpError(400, f"{k}: one of {', '.join(allowed)}")
+                d[k] = body[k]
+        if body.get("depth"):
+            try:
+                d["depth"] = max(1, min(256, int(body["depth"])))
+            except (TypeError, ValueError):
+                raise HttpError(400, "depth must be a number from 1 to 256") from None
+        return d
+
+    async def api_preview(self, body):
+        d = self.build(body)
+        return {"device": d, "hint": hint_for(d), "has_login": self.mgr.login_for(d["box"]) is not None}
+
+    async def api_add(self, body):
+        d = self.build(body)
+        user, password = (body.get("username") or "").strip(), body.get("password") or ""
+        if user or password:
+            if not (user and password):
+                raise HttpError(400, "Enter both the username and the password.")
+            err = await B.blocking(self.login_check, d["box"], user, password)
+            if err:
+                raise HttpError(400, err)
+        else:
+            login = self.mgr.login_for(d["box"])
+            if login is None:
+                raise HttpError(400, "Enter the login of a FRITZ!Box user for this box.")
+            user, password = login
+        d.update(username=user, password=password)
+        d = {k: d[k] for k in FIELDS if k in d}
+        try:
+            await self.mgr.add(d)
+        except ValueError as e:
+            raise HttpError(400, str(e)) from None
+        except Exception as e:  # noqa: BLE001 - e.g. the Supervisor rejected the options
+            raise HttpError(400, f"Could not save the configuration: {e}") from None
+        log.info("device %s added from the web UI", d["name"])
+        shown = {k: v for k, v in d.items() if k != "password"}
+        return {"device": shown, "hint": hint_for(d)}
+
+    async def api_remove(self, body):
+        name = body.get("name") or ""
+        try:
+            await self.mgr.remove(name)
+        except ValueError as e:
+            raise HttpError(400, str(e)) from None
+        except Exception as e:  # noqa: BLE001
+            raise HttpError(400, f"Could not save the configuration: {e}") from None
+        log.info("device %s removed from the web UI", name)
+        return {"removed": name}

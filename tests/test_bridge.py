@@ -6,6 +6,7 @@ which works on Linux only). Tests skip themselves if those ports can't be bound.
 """
 import argparse
 import asyncio
+import json
 import logging
 import os
 import socket
@@ -18,6 +19,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import aura_bridge as B  # noqa: E402
 import aura_proto as P  # noqa: E402
 import fake_aura_box as F  # noqa: E402
+import run  # noqa: E402
+import webui  # noqa: E402
 
 VIDPID = {"esp32c6": "303a:1001", "cp2102n": "10c4:ea60"}
 logging.getLogger("aura-bridge").addHandler(logging.NullHandler())  # keep test output clean
@@ -174,6 +177,9 @@ class BridgeEndToEnd(unittest.TestCase):
 
         async def body(s):
             await until(lambda: s.bridge.waiting_for == "device", 10, "missing-device state")
+            shown = s.bridge.status()["waiting"]                    # the web UI's text names what the box has
+            self.assertIn("doesn't offer this device", shown)
+            self.assertIn("Espressif USB JTAG/serial debug unit", shown)
 
         self.run_session(s, body)
         self.assertFalse(s.of("soap", action="ConnectDevice"))
@@ -203,6 +209,123 @@ class BridgeEndToEnd(unittest.TestCase):
         self.assertEqual(calls_while_connected, 0)               # no polling while the app is connected
         self.assertEqual(s.bridge.stats["app_starts"], 1)
         self.assertEqual(k.starts, 0)                            # reset when the app connected
+
+
+async def http(port, method, path, body=None, ctype="application/json"):
+    """One request to the web UI; returns (status, parsed JSON or raw bytes)."""
+    r, w = await asyncio.open_connection("127.0.0.1", port)
+    data = b"" if body is None else json.dumps(body).encode()
+    head = f"{method} {path} HTTP/1.1\r\nHost: test\r\nContent-Length: {len(data)}\r\n"
+    if body is not None:
+        head += f"Content-Type: {ctype}\r\n"
+    w.write(head.encode() + b"\r\n" + data)
+    await w.drain()
+    raw = await asyncio.wait_for(r.read(), 10)
+    w.close()
+    head, _, payload = raw.partition(b"\r\n\r\n")
+    status = int(head.split()[1])
+    return status, (json.loads(payload) if b"application/json" in head else payload)
+
+
+class WebUIEndToEnd(unittest.TestCase):
+    def setUp(self):
+        if not can_bind("127.0.0.1"):
+            self.skipTest("cannot bind 127.0.0.1:2066/49000")
+        self._ev = F.ev
+
+    def tearDown(self):
+        F.ev = self._ev
+
+    def test_add_use_and_remove_a_device(self):
+        events, saved = [], []
+        F.ev = lambda **kw: events.append(kw)
+        app = "core_openthread_border_router"
+
+        async def main():
+            box = F.Box(argparse.Namespace(ip="127.0.0.1", profile="esp32c6", stall_req=None))
+            await box.start()
+            mgr = run.Manager({"devices": [], "verbose": False}, save=saved.append)
+            web = webui.WebUI(mgr, "127.0.0.1", free_port(), login_check=lambda *a: None,
+                              port_check=lambda host, port: True)
+            await web.start()
+            try:
+                st, page = await http(web.port, "GET", "/")
+                self.assertEqual(st, 200)
+                self.assertIn(b"Add a device", page)
+                self.assertEqual((await http(web.port, "GET", "/api/state"))[1]["devices"], [])
+                self.assertEqual((await http(web.port, "POST", "/api/scan", {"box": "127.0.0.1"}, "text/plain"))[0], 415)
+                self.assertEqual((await http(web.port, "GET", "/nope"))[0], 404)
+
+                st, scan = await http(web.port, "POST", "/api/scan", {"box": "127.0.0.1"})
+                self.assertEqual(st, 200, scan)
+                dev = scan["devices"][0]
+                self.assertEqual((dev["vidpid"], dev["manufacturer"], dev["configured"]), ("303a:1001", "Espressif", None))
+                self.assertFalse(scan["has_login"])
+
+                pick = {"box": "127.0.0.1", "vidpid": dev["vidpid"], "serial": dev["serial"],
+                        "product": "Espressif USB JTAG/serial debug unit", "app": app}
+                st, pv = await http(web.port, "POST", "/api/preview", pick)
+                self.assertEqual((pv["device"]["name"], pv["device"]["listen"]), ("thread", "127.0.0.1:6638"))
+                self.assertIn("network_device", pv["hint"])
+
+                st, err = await http(web.port, "POST", "/api/add", pick)
+                self.assertEqual(st, 400)
+                self.assertIn("login", err["error"])
+
+                port = free_port()
+                st, added = await http(web.port, "POST", "/api/add",
+                                       dict(pick, listen=f"127.0.0.1:{port}", username="user", password="pw"))
+                self.assertEqual(st, 200, added)
+                self.assertNotIn("password", added["device"])
+                self.assertEqual(saved[-1]["devices"][0]["password"], "pw")
+                self.assertEqual(saved[-1]["devices"][0]["restart_app"], app)
+
+                bridge = mgr.running["thread"][0]
+                await until(lambda: bridge.ready, 10, "session")
+                for _ in range(B.DETECT_FRAMES):                  # one answer frame per query
+                    _, ok = await spinel_version(port)
+                    self.assertTrue(ok)
+                await until(lambda: bridge.framing == "hdlc", 5, "framing detection")
+
+                st, state = await http(web.port, "GET", "/api/state")
+                self.assertNotIn('"pw"', json.dumps(state))
+                self.assertEqual((state["devices"][0]["name"], state["devices"][0]["ready"]), ("thread", True))
+                self.assertEqual(state["boxes"], ["127.0.0.1"])
+                st, scan = await http(web.port, "POST", "/api/scan", {"box": "127.0.0.1"})
+                self.assertEqual(scan["devices"][0]["configured"], "thread")
+
+                self.assertEqual((await http(web.port, "POST", "/api/remove", {"name": "nope"}))[0], 400)
+                st, _ = await http(web.port, "POST", "/api/remove", {"name": "thread"})
+                self.assertEqual(st, 200)
+                self.assertEqual(saved[-1]["devices"], [])
+                self.assertNotIn("thread", mgr.running)
+            finally:
+                web.close()
+                await mgr.stop_all()
+                box.close()
+
+        asyncio.run(main())
+        self.assertEqual(len([e for e in events if e.get("action") == "DisconnectDevice"]), 1)
+
+    def test_only_the_ingress_proxy_gets_an_answer(self):
+        async def main():
+            mgr = run.Manager({"devices": [], "verbose": False}, save=lambda o: None)
+            web = webui.WebUI(mgr, "127.0.0.1", free_port(), allowed={"172.30.32.2"})
+            await web.start()
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", web.port)
+                writer.write(b"GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n")
+                await writer.drain()
+                try:
+                    answer = await asyncio.wait_for(reader.read(), 5)
+                except ConnectionResetError:  # closed with the request unread
+                    answer = b""
+                self.assertEqual(answer, b"")
+                writer.close()
+            finally:
+                web.close()
+
+        asyncio.run(main())
 
 
 class MultiDevice(unittest.TestCase):

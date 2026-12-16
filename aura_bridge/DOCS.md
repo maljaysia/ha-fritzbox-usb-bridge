@@ -33,7 +33,32 @@ Do this on every FRITZ!Box with a device plugged in.
 
 The FRITZ!Box offers a device only while it is plugged in. You can configure the app first and plug the device in later.
 
-## Configuration
+## Adding a device
+
+1. Start the app, then choose *Open Web UI* on its page. To keep it at hand, turn on *Show in sidebar*.
+2. Choose *Add a device*. Pick the FRITZ!Box, or enter its address the first time. Then choose *Show its devices*.
+   - The list shows what the FRITZ!Box offers right now: manufacturer, product, USB ID and serial number.
+   - A device that another computer uses, or that is already added, is marked as such.
+3. Pick the device, then the app that will use it.
+   - For the **OpenThread Border Router** and **Z-Wave JS** apps, the bridge fills in everything: the address it serves the device on, the line speed, and restarting the app after a FRITZ!Box restart.
+   - For any other app, or for Home Assistant itself (ZHA), it picks a free address on the internal app network.
+   - *Advanced settings* shows the values it chose. You can change them there.
+4. The first time you add a device on a FRITZ!Box, enter the login of the FRITZ!Box user from the setup above. The bridge checks the login before it saves anything.
+5. Choose *Add device*. The bridge starts serving the device right away, without a restart. The page then tells you what to enter in the app, for example `tcp://172.30.32.1:6638` as the Z-Wave JS socket.
+
+The device list shows the state of each device:
+
+- *Working*: the device is connected and an app uses it.
+- *Waiting for the app*: the device is connected, but no app uses it yet. *How to connect the app* then opens by itself.
+- *Waiting for the device*, with the reason: for example, it is not plugged in, or another computer holds it.
+
+Each device also shows the address to enter in its app, with a *Copy* button, and how long it has been connected. *Remove* stops serving a device and deletes its entry.
+
+The web UI saves its changes in the app's configuration, so the *Configuration* tab shows the same entries. You can edit them there too; the reference below describes every field. Changes on the *Configuration* tab apply when the app restarts.
+
+## Configuration reference
+
+You don't need this section if you add devices in the web UI.
 
 `devices` is a list with one entry per device. Each entry has these fields:
 
@@ -41,16 +66,16 @@ The FRITZ!Box offers a device only while it is plugged in. You can configure the
 |---|---|---|
 | `name` | yes | Short name for the log, for example `thread` or `zwave`. Lowercase letters, digits, `-` and `_`. |
 | `box` | yes | IPv4 address of the FRITZ!Box. |
-| `username`, `password` | yes | The FRITZ!Box user from step 2. |
-| `vidpid` | yes | USB vendor and product ID, for example `303a:1001` (ESP32 USB-Serial/JTAG) or `10c4:ea60` (CP210x). |
-| `serial` | no | USB serial number. Set it to bind to exactly one device when several identical ones are plugged in. |
+| `vidpid` | yes | USB vendor and product ID, for example `303a:1001` (ESP32 USB-Serial/JTAG) or `10c4:ea60` (CP210x). The web UI lists the IDs of all devices a FRITZ!Box offers. |
 | `listen` | yes | Address and port where the app serves the device. See "Choosing the listen address" below. |
-| `driver` | no | `auto` (default): `cdc-acm` if the device has a CDC data interface, `cp210x` for Silicon Labs chips, else `raw`. `raw` does no line setup. |
-| `baud` | no | Line speed for UART bridges such as the CP210x. Default 460800. Z-Wave sticks need `115200`. CDC devices like the ESP32 USB-Serial/JTAG ignore it. |
-| `lines` | no | DTR/RTS at session start. `auto` (default) sets them for `cp210x`, as Linux does when a program opens the port. It leaves them alone for `cdc-acm`, because an ESP32 resets when they change. `on` and `off` force a state. |
-| `framing` | no | A passive check of the device's output, counted in the log: `hdlc` (default, Thread/Spinel), `zwave` (Z-Wave Serial API) or `none`. |
-| `depth` | no | USB read requests kept queued on the FRITZ!Box. Default 64. 16 is plenty for Z-Wave. |
 | `restart_app` | no | The app that uses this device, for example `core_openthread_border_router` or `core_zwave_js`. If it crashed while the device was away, the bridge starts it again once the device is back. See "When the FRITZ!Box restarts" below. You find an app's name (its *slug*) in the address of its page in Home Assistant. |
+| `serial` | no | USB serial number. Set it to bind to exactly one device when several identical ones are plugged in. |
+| `username`, `password` | yes | The FRITZ!Box user from step 2 of the FRITZ!Box setup. |
+| `driver` | no | `auto` (default): `cdc-acm` if the device has a CDC data interface, `cp210x` for Silicon Labs chips, else `raw`. `raw` does no line setup. |
+| `baud` | no | Line speed. The default depends on the driver: 115200 for UART bridges such as the CP210x, which suits Z-Wave sticks; 460800 for `cdc-acm`. Devices with native USB, like the ESP32 USB-Serial/JTAG, ignore it. |
+| `lines` | no | DTR/RTS at session start. `auto` (default) sets them for `cp210x`, as Linux does when a program opens the port. It leaves them alone for `cdc-acm`, because an ESP32 resets when they change. `on` and `off` force a state. |
+| `framing` | no | A passive check of the device's output, counted in the log. `auto` (default) recognizes the format from the first frames and logs `framing detected: …`. If no known format shows up in the first 64 KB, the check stays off. `hdlc` (Thread/Spinel), `zwave` (Z-Wave Serial API) and `none` set it explicitly. |
+| `depth` | no | USB read requests kept queued on the FRITZ!Box. Default 64. 16 is plenty for Z-Wave. |
 
 `verbose` turns on debug logging.
 
@@ -71,11 +96,11 @@ Use a separate port for each device.
 devices:
   - name: thread
     box: 192.168.178.1
-    username: ha-usb
-    password: "your password"
     vidpid: "303a:1001"
     listen: 127.0.0.1:6638
     restart_app: core_openthread_border_router
+    username: ha-usb
+    password: "your password"
 verbose: false
 ```
 
@@ -87,14 +112,13 @@ In the OpenThread Border Router app, set `network_device` to `127.0.0.1:6638`. S
 devices:
   - name: zwave
     box: 192.168.178.1
-    username: ha-usb
-    password: "your password"
     vidpid: 10c4:ea60
     listen: 172.30.32.1:6639
-    baud: 115200
-    framing: zwave
-    depth: 16
     restart_app: core_zwave_js
+    username: ha-usb
+    password: "your password"
+    baud: 115200
+    depth: 16
 verbose: false
 ```
 
@@ -115,7 +139,7 @@ stats: ready=True client=True rx=992184 tx=618545 dropped_tx=0 sessions=1 restar
 ```
 
 - `ready`: the device is connected. `client`: an app is using the stream.
-- `hdlc ok/bad` or `zwave ok/bad`: frames from the device with a valid or invalid checksum. A few bad frames after a restart can be normal. A steadily rising count is not.
+- `hdlc ok/bad` or `zwave ok/bad`: frames from the device with a valid or invalid checksum. A few bad frames after a restart can be normal. A steadily rising count is not. `framing ?` means the format is not recognized yet, usually because no app has talked to the device so far.
 - `zwave nak/can/junk`: the stick rejected frames, or sent bytes outside any frame. Rising `junk` usually means a wrong `baud`.
 - `in_low`: the fewest queued read requests seen in the last minute, out of `depth`. Values near 0 mean the box can't keep up.
 - `health rtt`: round-trip time of a USB request to the FRITZ!Box.
@@ -159,8 +183,9 @@ To start other apps, the bridge needs the Supervisor role *manager*. That is why
 
 | Symptom | Likely cause |
 |---|---|
-| `USB-Fernanschluss not answering … switched off, or the box is unreachable` | USB-Fernanschluss is off, or the IP address is wrong. Check that `http://<box>:49000/aura.xml` loads. |
-| `device … not offered by the box` | The device is not plugged in, *Andere (z. B. Scanner)* is off, or `vidpid`/`serial` don't match. The FRITZ!Box page *USB-Fernanschluss* lists the devices it offers. |
+| `USB-Fernanschluss not answering … switched off, or the box is unreachable` in the log, or *No answer from USB-Fernanschluss* in the web UI | USB-Fernanschluss is off, or the IP address is wrong. Check that `http://<box>:49000/aura.xml` loads. |
+| `device … not offered by the box`, or the device is missing from the web UI's list | The device is not plugged in, *Andere (z. B. Scanner)* is off, or `vidpid`/`serial` don't match. The log line lists the devices the box does offer. |
+| *The login works for USB-Fernanschluss, but not for the FRITZ!Box web interface* | The user can connect devices, but the automatic recovery can't log in to the web interface. Check that the user may log in from the home network. |
 | `ConnectDevice: HTTP 401` | Wrong username or password, or the user lacks *FRITZ!Box Einstellungen*. |
 | `cannot listen on 172.30.32.1:…` | The address is wrong for your installation. Use `127.0.0.1` and an app on the host network, or check the address of the `hassio` network interface. |
 | `restart_app …: HTTP 404 …; not watching it` | No app with that slug is installed. Check the name in the address of the app's page. |

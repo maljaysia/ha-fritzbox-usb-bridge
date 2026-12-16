@@ -16,9 +16,18 @@ startup: services
 # Allow the clean shutdown (abort endpoints, DisconnectDevice) to finish.
 timeout: 30
 
-# Supervisor API, only for `restart_app`: read that app's state and start it
-# again after it crashed while its device was away. Starting another app
-# needs the manager role.
+# Web UI for adding devices. With the host network the Supervisor picks a
+# free port (0); the app listens on it only at 172.30.32.1 and accepts only
+# the Supervisor's ingress proxy.
+ingress: true
+ingress_port: 0
+panel_icon: mdi:usb-port
+panel_title: FRITZ!Box USB
+
+# Supervisor API: save the devices added in the web UI, list the installed
+# apps, and for `restart_app` read that app's state and start it again after
+# it crashed while its device was away. Starting another app needs the
+# manager role.
 hassio_api: true
 hassio_role: manager
 
@@ -26,29 +35,24 @@ hassio_role: manager
 # time, and a probe would replace the real client's connection.
 
 options:
-  devices:
-    - name: thread
-      box: "192.168.178.1"
-      username: ""
-      password: ""
-      vidpid: "303a:1001"
-      listen: "127.0.0.1:6638"
-      restart_app: core_openthread_border_router
+  devices: []
   verbose: false
 
 schema:
+  # The Configuration tab sums up each device as its values in this order, cut
+  # to the row's width: the fields that tell devices apart come first.
   devices:
     - name: match(^[a-z0-9_-]{1,24}$)
       box: str
+      vidpid: match(^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$)
+      listen: str
+      restart_app: str?
+      serial: str?
       username: str
       password: password
-      vidpid: match(^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$)
-      serial: str?
-      listen: str
       driver: list(auto|cdc-acm|cp210x|raw)?
       baud: int(300,4000000)?
       lines: list(auto|on|off)?
-      framing: list(hdlc|zwave|none)?
+      framing: list(auto|hdlc|zwave|none)?
       depth: int(1,256)?
-      restart_app: str?
   verbose: bool

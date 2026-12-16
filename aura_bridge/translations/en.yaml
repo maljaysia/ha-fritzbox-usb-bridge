@@ -2,11 +2,82 @@ configuration:
   devices:
     name: Devices
     description: >-
-      One entry per USB device on a FRITZ!Box: name, box, username, password,
-      vidpid, listen, and optionally serial, driver, baud, lines, framing,
-      depth and restart_app (the app that uses the device, started again if
-      it crashed while the device was away). The Documentation tab explains
-      every field and has examples.
+      Easier: add devices in the app's web UI (Open Web UI). It lists the USB
+      devices your FRITZ!Box offers and fills in every field for you. By hand:
+      one entry per device; the Documentation tab explains every field and
+      has examples.
+    fields:
+      name:
+        name: Name
+        description: >-
+          Short name for the log, for example thread or zwave: lowercase
+          letters, digits, - and _. Tip: the web UI (Open Web UI) fills in
+          this whole form for you, from the devices your FRITZ!Box offers.
+      box:
+        name: FRITZ!Box address
+        description: >-
+          IPv4 address of the FRITZ!Box the device is plugged into, for
+          example 192.168.178.1.
+      vidpid:
+        name: USB ID
+        description: >-
+          Vendor and product ID, for example 303a:1001 (ESP32) or 10c4:ea60
+          (CP210x). The web UI lists the IDs of all devices the FRITZ!Box
+          offers.
+      listen:
+        name: Serve on
+        description: >-
+          Address and port where apps reach the device. 127.0.0.1:6638 for
+          apps on the host network (OpenThread Border Router, ZHA);
+          172.30.32.1:6639 for all other apps (Z-Wave JS, Zigbee2MQTT). One
+          port per device. Never 0.0.0.0.
+      restart_app:
+        name: App to restart
+        description: >-
+          The app that uses this device, by its slug, for example
+          core_openthread_border_router or core_zwave_js. If it crashed while
+          the device was away, for example during a FRITZ!Box restart, the
+          bridge starts it again. The slug is in the address of the app's
+          page.
+      serial:
+        name: USB serial number
+        description: >-
+          Optional. Picks exactly this device when several identical ones are
+          plugged in.
+      username:
+        name: FRITZ!Box username
+        description: >-
+          A FRITZ!Box user with the right "FRITZ!Box Einstellungen", ideally
+          one only for this app, without internet access.
+      password:
+        name: FRITZ!Box password
+        description: >-
+          Stored in plain text in the app's configuration and in backups.
+      driver:
+        name: Driver
+        description: >-
+          Leave empty or auto: chosen from the device's USB descriptors.
+      baud:
+        name: Line speed (baud)
+        description: >-
+          Leave empty for the default: 115200 for UART bridges such as the
+          CP210x, which suits Z-Wave sticks; 460800 otherwise. Native USB
+          devices like the ESP32 ignore it.
+      lines:
+        name: DTR/RTS lines
+        description: >-
+          Leave empty or auto: switched on for the CP210x, left alone for CDC
+          devices, because an ESP32 resets when they change.
+      framing:
+        name: Frame check
+        description: >-
+          Leave empty or auto: the format is recognized from the first
+          frames. Only counts valid and broken frames for the log; the data
+          passes unchanged.
+      depth:
+        name: Queued USB reads
+        description: >-
+          Leave empty for 64. 16 is plenty for Z-Wave.
   verbose:
     name: Debug logging
     description: Log every session step, including the device's USB descriptors.

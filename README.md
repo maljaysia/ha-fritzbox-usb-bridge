@@ -26,10 +26,9 @@ Other combinations will probably work, but nobody has checked them yet. Reports 
 
 1. Click the button above, or add this repository by hand: in Home Assistant, open the app store, choose *⋮ → Repositories*, and add `https://github.com/novag/ha-fritzbox-usb-bridge`.
 2. Install **FRITZ!Box USB Bridge**. Home Assistant builds it on your machine, which takes a minute.
-3. Follow the app's *Documentation* tab:
-   - on the FRITZ!Box, enable USB-Fernanschluss and create a user for the app;
-   - configure the device in the app;
-   - point the OpenThread Border Router or Z-Wave JS app at the bridge.
+3. On the FRITZ!Box, enable USB-Fernanschluss and create a user for the app, as the app's *Documentation* tab describes.
+4. Start the app and choose *Open Web UI*. Under *Add a device*, the bridge lists the USB devices the FRITZ!Box offers. Pick yours and the app that will use it.
+5. The page tells you what to enter in that app, for example the socket address for Z-Wave JS.
 
 The app runs on 64-bit Home Assistant OS and Supervised installations (aarch64, amd64).
 
@@ -62,7 +61,8 @@ The app runs on 64-bit Home Assistant OS and Supervised installations (aarch64, 
   - Turn on the FRITZ!Box two-factor authentication. Security-sensitive changes then need a second confirmation, such as a button press on the box or a code from an authenticator app. USB-Fernanschluss needs no confirmation, so the bridge keeps working, including its off/on recovery. Someone who learns the password can then do much less with it.
 - **The app has the Supervisor role *manager*.** It uses that role only to read the state of the app named in `restart_app` and to start it again. Home Assistant therefore shows a lower security rating for this app.
 - **USB-Fernanschluss traffic between the box and the bridge is not encrypted.** Anyone on the path can read and inject USB traffic. Across sites, run it through a VPN.
-- **The bridge's TCP ports have no authentication.** Listen on `127.0.0.1`, or on the internal app network `172.30.32.1`, never on `0.0.0.0`.
+- **The bridge's TCP ports have no authentication.** Listen on `127.0.0.1`, or on the internal app network `172.30.32.1`, never on `0.0.0.0`. The web UI picks one of these two for you.
+- **The web UI is reachable only through Home Assistant.** It accepts connections only from Home Assistant's ingress proxy, which lets in only Home Assistant administrators. It never shows stored passwords.
 
 ## Using it without Home Assistant
 
@@ -99,6 +99,14 @@ The `aura_bridge/` folder also has small tools:
 
 ```sh
 python3 -m unittest discover -s tests -v
+```
+
+To try the web UI outside Home Assistant, start the simulated FRITZ!Box and the app with an options file. In this mode the web UI has no access control, so bind it to `127.0.0.1`:
+
+```sh
+python3 tests/fake_aura_box.py --ip 127.0.0.1 --profile esp32c6 &
+echo '{"devices": []}' > /tmp/options.json
+python3 aura_bridge/run.py /tmp/options.json --web 127.0.0.1:8099
 ```
 
 The tests run the bridge against a simulated FRITZ!Box (`tests/fake_aura_box.py`). The simulator imitates an ESP32-C6 and a CP2102N Z-Wave controller. It binds TCP ports 2066 and 49000 on `127.0.0.1`, plus `127.0.0.2` and `127.0.0.3` for the multi-device test, which runs on Linux only.

@@ -26,10 +26,12 @@ ESP_CFG = bytes.fromhex(
 CP_DEV = bytes.fromhex("1201000200000040c41060ea000101020301")
 CP_CFG = bytes.fromhex("0902200001010080320904000002ff0000000705020240000007058202400000")
 PROFILES = {
-    "esp32c6": dict(hw="303A;1001", serial="00:11:22:33:44:55",
+    "esp32c6": dict(hw="0x303A;0x1001;0x0102", serial="00:11:22:33:44:55", name="USB JTAG/serial debug unit",
+                    manufacturer="Espressif",
                     dev=bytes.fromhex("12010002ef0201403a3001100101010203 01".replace(" ", "")), cfg=ESP_CFG,
                     out=0x21, inp=0xA1),
-    "cp2102n": dict(hw="10C4;EA60", serial="0123456789abcdef0123456789abcdef", dev=CP_DEV, cfg=CP_CFG,
+    "cp2102n": dict(hw="0x10C4;0xEA60;0x0100", serial="0123456789abcdef0123456789abcdef",
+                    name="CP2102N USB to UART Bridge Controller", manufacturer="Silicon Labs", dev=CP_DEV, cfg=CP_CFG,
                     out=0x22, inp=0xA2),
 }
 
@@ -65,7 +67,8 @@ class Box:
             if action == "GetListInfo":
                 out = {"NewNumber": 1}
             elif action in ("GetDeviceByIndex", "GetDeviceByHandle"):
-                out = {"NewDeviceHandle": 7, "NewHardwareId": self.p["hw"], "NewSerialNumber": self.p["serial"],
+                out = {"NewDeviceHandle": 7, "NewName": self.p["name"], "NewHardwareId": self.p["hw"],
+                       "NewSerialNumber": self.p["serial"], "NewManufacturer": self.p["manufacturer"],
                        "NewStatus": self.status, "NewClientIP": self.client_ip}
             elif action == "ConnectDevice":
                 self.status, self.client_ip = "1", peer

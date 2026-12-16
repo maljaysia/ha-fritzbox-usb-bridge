@@ -48,10 +48,14 @@ def _connection(timeout):
     raise Error("no SUPERVISOR_SOCKET or SUPERVISOR_TOKEN: not running as a Home Assistant app", 0)
 
 
-def _call(method, path, timeout):
+def _call(method, path, timeout, body=None):
     conn, headers = _connection(timeout)
+    data = None
+    if method == "POST":
+        data = json.dumps(body).encode() if body is not None else b""
+        headers = dict(headers, **{"Content-Type": "application/json"})
     try:
-        conn.request(method, path, body=b"" if method == "POST" else None, headers=headers)
+        conn.request(method, path, body=data, headers=headers)
         r = conn.getresponse()
         status, text = r.status, r.read().decode(errors="replace")
     except (OSError, http.client.HTTPException) as e:
@@ -79,3 +83,19 @@ def app_state(slug, timeout=10):
 def start_app(slug, timeout=180):
     """Returns once the app has started (the Supervisor waits for its startup)."""
     _call("POST", f"/addons/{slug}/start", timeout)
+
+
+def installed_apps(timeout=10):
+    """[{slug, name, state}] of the installed apps (needs the manager role)."""
+    return [{k: a.get(k) for k in ("slug", "name", "state")}
+            for a in _call("GET", "/addons", timeout).get("addons", [])]
+
+
+def self_info(timeout=10):
+    """This app's info, e.g. ingress_port."""
+    return _call("GET", "/addons/self/info", timeout)
+
+
+def set_self_options(options, timeout=20):
+    """Save this app's options. The Supervisor checks them against the schema in config.yaml."""
+    _call("POST", "/addons/self/options", timeout, {"options": options})
