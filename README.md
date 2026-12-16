@@ -2,6 +2,8 @@
 
 Use USB serial devices that are plugged into a **FRITZ!Box** from **Home Assistant**. Examples are a Thread radio for the OpenThread Border Router app, or a Z-Wave stick for the Z-Wave JS app. Zigbee sticks for ZHA and Zigbee2MQTT are supported too, but not tested yet.
 
+![The app's web UI with two devices: a Thread radio for the OpenThread Border Router and a Z-Wave stick for Z-Wave JS, both working](docs/web-ui.png)
+
 The bridge speaks the protocol of the FRITZ!Box feature *USB-Fernanschluss* (USB remote connection, internally called AURA). AVM's own client for it exists only for Windows. The bridge needs no extra hardware and no modified firmware. The FRITZ!Box can sit wherever the radio works best, in the same network or at another site behind a VPN.
 
 [![Open your Home Assistant instance and show the add app repository dialog with this repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fnovag%2Fha-fritzbox-usb-bridge)
@@ -17,8 +19,8 @@ The bridge speaks the protocol of the FRITZ!Box feature *USB-Fernanschluss* (USB
 
 | FRITZ!Box | FRITZ!OS | Device | Status |
 |---|---|---|---|
-| 6660 Cable | 8.51 | ESP32-C6 running OpenThread RCP firmware (USB-Serial/JTAG, CDC-ACM), reached over WireGuard | In use with the OpenThread Border Router app since December 2026. Survives FRITZ!Box restarts with `restart_app` |
-| 7530 | 8.25 | Z-Wave stick with CP2102N (700 series), same LAN as Home Assistant | In use with the Z-Wave JS app since December 2026. An existing Z-Wave network moved over with all its devices |
+| 6660 Cable | 8.51 | ESP32-C6 Super Mini running OpenThread RCP firmware (USB-Serial/JTAG, CDC-ACM), reached over WireGuard | In use with the OpenThread Border Router app since December 2026. Survives FRITZ!Box restarts with `restart_app` |
+| 7530 | 8.25 | Aeotec Z-Stick 7 (Z-Wave 700 series, CP2102N), same LAN as Home Assistant | In use with the Z-Wave JS app since December 2026. An existing Z-Wave network moved over with all its devices |
 
 Other combinations will probably work, but nobody has checked them yet. That includes every Zigbee stick: the bridge recognizes their protocols (EZSP, Z-Stack, deCONZ), and the setup follows the ZHA and Zigbee2MQTT documentation, but it has not run with a real one. Reports are welcome, whether it worked or not.
 
