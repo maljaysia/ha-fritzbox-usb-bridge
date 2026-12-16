@@ -1,0 +1,10 @@
+configuration:
+  devices:
+    name: Devices
+    description: >-
+      One entry per USB device on a FRITZ!Box: name, box, username, password,
+      vidpid, listen, and optionally serial, driver, baud, lines, framing and
+      depth. The Documentation tab explains every field and has examples.
+  verbose:
+    name: Debug logging
+    description: Log every session step, including the device's USB descriptors.

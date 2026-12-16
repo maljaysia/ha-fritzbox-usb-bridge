@@ -1,0 +1,46 @@
+name: "FRITZ!Box USB Bridge"
+description: "Use USB serial devices plugged into a FRITZ!Box (USB-Fernanschluss), e.g. a Thread radio or a Z-Wave stick"
+version: "1.0.0"
+slug: aura_bridge
+url: "https://github.com/novag/ha-fritzbox-usb-bridge"
+
+arch:
+  - aarch64
+  - amd64
+
+# Host network: a bridge can listen on 127.0.0.1 of the host, for apps that
+# also use the host network (OpenThread Border Router), or on the internal
+# app network's gateway 172.30.32.1, for apps that don't (Z-Wave JS).
+host_network: true
+startup: services
+# Allow the clean shutdown (abort endpoints, DisconnectDevice) to finish.
+timeout: 30
+
+# No TCP health check on the listen ports: a bridge serves one client at a
+# time, and a probe would replace the real client's connection.
+
+options:
+  devices:
+    - name: thread
+      box: "192.168.178.1"
+      username: ""
+      password: ""
+      vidpid: "303a:1001"
+      listen: "127.0.0.1:6638"
+  verbose: false
+
+schema:
+  devices:
+    - name: match(^[a-z0-9_-]{1,24}$)
+      box: str
+      username: str
+      password: password
+      vidpid: match(^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$)
+      serial: str?
+      listen: str
+      driver: list(auto|cdc-acm|cp210x|raw)?
+      baud: int(300,4000000)?
+      lines: list(auto|on|off)?
+      framing: list(hdlc|zwave|none)?
+      depth: int(1,256)?
+  verbose: bool
