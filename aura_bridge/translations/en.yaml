@@ -67,8 +67,9 @@ configuration:
       lines:
         name: DTR/RTS lines
         description: >-
-          Leave empty or auto: switched on for the CP210x, left alone for CDC
-          devices, because an ESP32 resets when they change.
+          Leave empty or auto: switched on for UART bridges (CP210x, FTDI,
+          CH34x), left alone for CDC devices, because an ESP32 resets when
+          they change.
       framing:
         name: Frame check
         description: >-

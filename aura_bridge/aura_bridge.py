@@ -8,6 +8,8 @@ Router app's `network_device`, or a CP2102N Z-Wave stick (10c4:ea60) for the Z-W
 The interface and endpoints come from the device's configuration descriptor. Drivers:
 - cdc-acm: CDC data interface; SET_LINE_CODING (and line state) on the CDC control interface.
 - cp210x:  Silicon Labs CP210x vendor requests, set up like the Linux cp210x driver does on open().
+- ftdi:    FTDI vendor requests like Linux ftdi_sio; strips the 2 status bytes from every IN packet. Untested.
+- ch34x:   WCH CH340/CH341 vendor requests like Linux ch341. Untested.
 - raw:     first interface with a bulk IN/OUT pair, no line setup.
 
 Recovery rules (see docs/PROTOCOL.md, "Box quirks"):
@@ -39,12 +41,24 @@ import supervisor_api  # noqa: E402
 from aura_soap import Aura, load_cred  # noqa: E402
 
 log = logging.getLogger("aura-bridge")
-CDC_ACM, CP210X, RAW = "cdc-acm", "cp210x", "raw"
-DRIVERS = ("auto", CDC_ACM, CP210X, RAW)
-VID_SILABS = 0x10C4
+CDC_ACM, CP210X, FTDI, CH34X, RAW = "cdc-acm", "cp210x", "ftdi", "ch34x", "raw"
+DRIVERS = ("auto", CDC_ACM, CP210X, FTDI, CH34X, RAW)
+VID_SILABS, VID_FTDI, VID_WCH = 0x10C4, 0x0403, 0x1A86
+VENDOR_DRIVERS = {VID_SILABS: CP210X, VID_FTDI: FTDI, VID_WCH: CH34X}
 # CP210x vendor requests (AN571), interface recipient, wIndex = interface number
 CP_IFC_ENABLE, CP_SET_LINE_CTL, CP_SET_MHS, CP_SET_FLOW, CP_GET_FLOW, CP_SET_BAUDRATE = 0x00, 0x03, 0x07, 0x13, 0x14, 0x1E
 CP_LINE_8N1 = 0x0800
+# FTDI vendor requests (Linux ftdi_sio), device recipient, wIndex = port: 0, or 1.. on multi-port chips
+FT_RESET, FT_SET_MODEM_CTRL, FT_SET_FLOW_CTRL, FT_SET_BAUD_RATE, FT_SET_DATA, FT_SET_LATENCY_TIMER = 0, 1, 2, 3, 4, 9
+FT_DATA_8N1 = 0x0008
+FT_LINE_ERRORS = 0x1E          # line status byte: overrun, parity, framing error, break
+FT_FRAC = (0, 3, 2, 4, 1, 5, 6, 7)   # how the chips encode a divisor's eighths
+# CH340/CH341 vendor requests and registers (Linux ch341), device recipient
+CH_READ_VERSION, CH_READ_REG, CH_WRITE_REG, CH_SERIAL_INIT, CH_MODEM_CTRL = 0x5F, 0x95, 0x9A, 0xA1, 0xA4
+CH_REG_BREAK, CH_REG_PRESCALER, CH_REG_DIVISOR, CH_REG_LCR, CH_REG_LCR2 = 0x05, 0x12, 0x13, 0x18, 0x25
+CH_LCR_8N1 = 0xC3              # receiver and transmitter on, 8 data bits, no parity, 1 stop bit
+CH_DTR, CH_RTS = 0x20, 0x40
+CH_CLOCK = 48_000_000
 TAG_SETUP = 0xF000
 TAG_HEALTH = 0xE000
 TAG_CTRL = 0xD000
@@ -113,14 +127,18 @@ class LinkDown(Exception):
 class Layout:
     """Where the serial stream lives on the device, and how to drive it."""
 
-    def __init__(self, driver, ctrl_if, data_if, ep_out, ep_in, maxp):
+    def __init__(self, driver, ctrl_if, data_if, ep_out, ep_in, maxp, maxp_in=None, ports=1):
         self.driver, self.ctrl_if, self.data_if = driver, ctrl_if, data_if
         self.ep_out_addr, self.ep_in_addr, self.maxp = ep_out, ep_in, maxp
         self.ep_out, self.ep_in = P.pipe(ep_out, 2), P.pipe(ep_in, 2)
+        self.maxp_in = maxp_in or maxp      # FTDI: status bytes start every IN packet of this size
+        self.ports = ports                  # FTDI: interfaces on the chip (2 or 4 on FT2232/FT4232)
+        self.bcd = None                     # FTDI: bcdDevice, which tells the chip family
 
     def __str__(self):
+        chip = f", chip 0x{self.bcd:04x}" if self.bcd is not None else ""
         return (f"{self.driver}: data interface {self.data_if} (bulk OUT 0x{self.ep_out_addr:02x}, IN 0x{self.ep_in_addr:02x}, "
-                f"maxp {self.maxp}), control interface {self.ctrl_if}")
+                f"maxp {self.maxp}), control interface {self.ctrl_if}{chip}")
 
 
 def parse_interfaces(cfg):
@@ -150,7 +168,7 @@ def choose_layout(vid, cfg, driver="auto"):
     comm = next((f for f in ifs if f["cls"] == 0x02 and f["sub"] == 0x02), None)   # CDC ACM control
     data = next((f for f in ifs if f["cls"] == 0x0A and bulk_pair(f)), None)        # CDC data
     if driver == "auto":
-        driver = CDC_ACM if data else CP210X if vid == VID_SILABS else RAW
+        driver = CDC_ACM if data else VENDOR_DRIVERS.get(vid, RAW)
     if driver == CDC_ACM:
         if data is None:
             raise ValueError("no CDC data interface with a bulk IN/OUT pair")
@@ -162,8 +180,80 @@ def choose_layout(vid, cfg, driver="auto"):
             raise ValueError("no interface with a bulk IN/OUT pair")
         itf = cands[0]
         ctrl_if = itf["num"]
+        if driver == FTDI:                  # requests name the port: 0, or A=1, B=2... on multi-port chips
+            ctrl_if = itf["num"] + 1 if len(ifs) > 1 else 0
     (o, _, maxp_o), (n, _, maxp_i) = bulk_pair(itf)
-    return Layout(driver, ctrl_if, itf["num"], o, n, min(maxp_o, maxp_i))
+    return Layout(driver, ctrl_if, itf["num"], o, n, min(maxp_o, maxp_i), maxp_i, len(ifs))
+
+
+def _ftdi_div(divisor3):
+    """A divisor in eighths, in the encoding of FTDI chips (Linux ftdi_232bm_baud_base_to_divisor)."""
+    d = divisor3 >> 3 | FT_FRAC[divisor3 & 7] << 14
+    return 0 if d == 1 else 1 if d == 0x4001 else d      # 1.0 and 1.5 have their own codes
+
+
+def ftdi_baud(baud, bcd, ports, port):
+    """wValue and wIndex of SET_BAUD_RATE, as Linux ftdi_sio computes them. bcd: the chip's bcdDevice;
+    ports: its number of interfaces; port: the wIndex port number."""
+    if ports == 1 and bcd < 0x400:
+        raise ValueError(f"FTDI chip 0x{bcd:04x} (FT8U232AM or older) is not supported")
+    if ports > 1:
+        high_speed = bcd in (0x0700, 0x0800) or bcd >= 0x2800       # FT2232H, FT4232H, the HP series
+    else:
+        high_speed = 0x0900 <= bcd < 0x1000 or bcd >= 0x2800       # FT232H, the HP series
+    if high_speed and 1200 <= baud <= 12_000_000:   # 120 MHz clock, divide by 2.5 off (bit 17)
+        div = _ftdi_div((8 * 120_000_000 + 5 * baud) // (10 * baud)) | 0x20000
+    elif 0 < baud <= 3_000_000 and not (high_speed and baud >= 1200):
+        div = _ftdi_div((48_000_000 + baud) // (2 * baud))
+    else:
+        raise ValueError(f"{baud} baud is out of range for FTDI chip 0x{bcd:04x}")
+    value, index = div & 0xFFFF, div >> 16
+    if high_speed or ports > 1:
+        index = index << 8 | port
+    return value, index
+
+
+def ftdi_payload(data, pos, maxp):
+    """Strip the 2 status bytes FTDI chips put at the start of every USB packet. data: a piece of one bulk IN
+    transfer, pos: where the piece starts in it, maxp: the packet size. Returns the data and the number of
+    packets reporting a line error (overrun, parity, framing, break)."""
+    out, errors, i = bytearray(), 0, 0
+    while i < len(data):
+        off = (pos + i) % maxp
+        end = min(len(data), i + maxp - off)            # end of this packet within data
+        if off < 2:
+            head = min(end, i + 2 - off)
+            errors += any((pos + j) % maxp == 1 and data[j] & FT_LINE_ERRORS for j in range(i, head))
+            i = head
+        out += data[i:end]
+        i = end
+    return bytes(out), errors
+
+
+def ch34x_divisor(baud, limited=False):
+    """Prescaler (low byte) and divisor (high byte) register values for a CH340/CH341 line speed, as Linux
+    ch341_get_divisor computes them: baud = 48 MHz / (2^(12 - 3*ps - fact) * div). limited: the chip variants
+    whose prescaler only works with fact = 0 below ps = 3."""
+    def clk_div(ps, fact):
+        return 1 << (12 - 3 * ps - fact)
+    speed = min(max(baud, -(-CH_CLOCK // (clk_div(0, 0) * 256))), CH_CLOCK // (clk_div(3, 0) * 2))  # 46..3000000
+    fact = 1
+    for ps in (3, 2, 1, 0):
+        if speed > CH_CLOCK // (clk_div(ps, 1) * 512):
+            break
+    else:
+        raise ValueError(f"{baud} baud is out of range for a CH34x")
+    cd = clk_div(ps, fact)
+    div = CH_CLOCK // (cd * speed)
+    if div < 9 or div > 255 or (limited and ps < 3):
+        div, cd, fact = div // 2, cd * 2, 0
+    if div < 2:
+        raise ValueError(f"{baud} baud is out of range for a CH34x")
+    if 16 * CH_CLOCK // (cd * div) - 16 * speed >= 16 * speed - 16 * CH_CLOCK // (cd * (div + 1)):
+        div += 1                                        # the next divisor comes closer
+    if fact == 1 and div % 2 == 0:                      # an even divisor: the lower clock is more tolerant
+        div, fact = div // 2, 0
+    return (0x100 - div) << 8 | fact << 2 | ps
 
 
 class AppKeeper:
@@ -328,6 +418,7 @@ class Bridge:
         self.out_tag = 0
         self.out_pending = {}
         self.in_posted = 0
+        self.in_pos = {}                # FTDI: bulk IN tag -> bytes of that transfer seen so far
         self.in_low = None          # lowest in_posted seen after a completion (per stats interval)
         self.layout = None
         self.max_ctrl = 255
@@ -459,6 +550,12 @@ class Bridge:
         if m.type == P.T_BULK_IN | P.REPLY:
             if m.status in (P.ST_OK, P.ST_MORE):
                 data = m.data
+                if self.layout.driver == FTDI:     # a transfer can come in pieces: track where each one starts
+                    pos = self.in_pos.pop(m.tag, 0)
+                    if m.status == P.ST_MORE:
+                        self.in_pos[m.tag] = pos + len(data)
+                    data, errors = ftdi_payload(data, pos, self.layout.maxp_in)
+                    self.stats["line_errors"] += errors
                 if data:
                     self.stats["rx"] += len(data)
                     if self.client is not None:
@@ -472,6 +569,7 @@ class Bridge:
                         self.post_in()
             else:
                 self.in_posted -= 1
+                self.in_pos.pop(m.tag, None)
                 if m.status != P.ST_CANCELLED:
                     # A chip reset (e.g. into the ROM download mode) can fail a few in-flight transfers.
                     # Re-post and carry on; give up only if errors keep coming (endpoint stalled/gone).
@@ -613,6 +711,7 @@ class Bridge:
             self.in_errors = []
             self.out_pending.clear()
             self.in_posted = 0
+            self.in_pos = {}
             self.decoder = self.new_decoder()
             for _ in range(self.a.depth):
                 self.post_in()
@@ -677,6 +776,11 @@ class Bridge:
                 if L.driver == CP210X:      # like Linux close(): drop DTR/RTS (HUPCL), disable the UART
                     await self.ctrl(link, 0x41, CP_SET_MHS, 0x0300, L.ctrl_if, what="SET_MHS off")
                     await self.ctrl(link, 0x41, CP_IFC_ENABLE, 0, L.ctrl_if, what="IFC_ENABLE 0")
+                elif L.driver == FTDI:      # Linux ftdi_dtr_rts(0): flow control off, drop DTR/RTS
+                    await self.ctrl(link, 0x40, FT_SET_FLOW_CTRL, 0, L.ctrl_if, what="FTDI SET_FLOW_CTRL")
+                    await self.ctrl(link, 0x40, FT_SET_MODEM_CTRL, 0x0300, L.ctrl_if, what="FTDI SET_MODEM_CTRL off")
+                elif L.driver == CH34X:     # drop DTR/RTS
+                    await self.ctrl(link, 0x40, CH_MODEM_CTRL, 0xFFFF, 0, what="CH34x MODEM_CTRL off")
         except (LinkDown, asyncio.TimeoutError, RuntimeError, OSError) as e:
             self.log.warning("endpoint cleanup incomplete: %s", e)
         if link.down.done():                # never DisconnectDevice after a drop: it hangs aurad
@@ -707,7 +811,13 @@ class Bridge:
         total = struct.unpack_from("<H", head, 2)[0]
         cfg = await self.ctrl(link, 0x80, 6, 0x0200, 0, min(total, self.max_ctrl), what="GET_DESCRIPTOR(configuration)")
         self.log.debug("configuration descriptor (%d of %d bytes): %s", len(cfg), total, cfg.hex())
-        return choose_layout(self.vid, cfg, self.a.driver)
+        layout = choose_layout(self.vid, cfg, self.a.driver)
+        if layout.driver == FTDI:           # bcdDevice tells the chip family, which encodes line speeds its own way
+            dev = await self.ctrl(link, 0x80, 6, 0x0100, 0, 18, what="GET_DESCRIPTOR(device)")
+            if len(dev) < 14:
+                raise RuntimeError(f"short device descriptor {dev.hex()}")
+            layout.bcd = struct.unpack_from("<H", dev, 12)[0]
+        return layout
 
     @property
     def baud(self):
@@ -726,10 +836,10 @@ class Bridge:
                 "rtt_ms": round(statistics.median(self.rtt_recent)) if self.rtt_recent else None}
 
     def want_lines(self):
-        """DTR/RTS state for session start. auto: asserted for cp210x (as Linux does on open), left alone
-        for cdc-acm (an ESP32's USB-Serial/JTAG turns DTR/RTS changes into chip resets)."""
+        """DTR/RTS state for session start. auto: asserted for the UART bridges (as Linux does on open), left
+        alone for cdc-acm (an ESP32's USB-Serial/JTAG turns DTR/RTS changes into chip resets)."""
         if self.a.lines == "auto":
-            return True if self.layout.driver == CP210X else None
+            return True if self.layout.driver in (CP210X, FTDI, CH34X) else None
         return self.a.lines == "on"
 
     async def line_setup(self, link):
@@ -750,6 +860,40 @@ class Bridge:
             hs = (hs & ~0x7B) | (0x01 if on else 0)     # no CTS/DSR/DCD handshake or DSR sensitivity; DTR static
             repl = (repl & ~0xC3) | (0x40 if on else 0)  # no XON/XOFF; RTS static
             await self.ctrl(link, 0x41, CP_SET_FLOW, 0, ifc, data=struct.pack("<IIII", hs, repl, 128, 128), what="SET_FLOW")
+        elif L.driver == FTDI:
+            # Linux ftdi_open(): reset the port, then termios (8N1, line speed, no flow control), then DTR/RTS.
+            try:
+                value, index = ftdi_baud(self.baud, L.bcd, L.ports, ifc)
+            except ValueError as e:
+                raise RuntimeError(str(e)) from None
+            await self.ctrl(link, 0x40, FT_RESET, 0, ifc, what="FTDI RESET")
+            await self.ctrl(link, 0x40, FT_SET_LATENCY_TIMER, 16, ifc, what="FTDI SET_LATENCY_TIMER")
+            await self.ctrl(link, 0x40, FT_SET_DATA, FT_DATA_8N1, ifc, what="FTDI SET_DATA")
+            await self.ctrl(link, 0x40, FT_SET_BAUD_RATE, value, index, what="FTDI SET_BAUD_RATE")
+            await self.ctrl(link, 0x40, FT_SET_FLOW_CTRL, 0, ifc, what="FTDI SET_FLOW_CTRL")
+        elif L.driver == CH34X:
+            # Linux ch341_configure() and ch341_open(): chip version, init, line speed and 8N1, then DTR/RTS.
+            ver = await self.ctrl(link, 0xC0, CH_READ_VERSION, 0, 0, 2, what="CH34x READ_VERSION")
+            if not ver:
+                raise RuntimeError("CH34x READ_VERSION returned no data")
+            await self.ctrl(link, 0x40, CH_SERIAL_INIT, 0, 0, what="CH34x SERIAL_INIT")
+            try:        # like Linux: chips that stall this read have a limited prescaler
+                await self.ctrl(link, 0xC0, CH_READ_REG, CH_REG_BREAK, 0, 2, what="CH34x READ_REG")
+                limited = False
+            except RuntimeError:
+                limited = True
+            try:
+                div = ch34x_divisor(self.baud, limited)
+            except ValueError as e:
+                raise RuntimeError(str(e)) from None
+            if ver[0] > 0x27:
+                div |= 0x80             # send data at once rather than waiting for a full packet
+            self.log.info("CH34x version 0x%02x%s", ver[0], ", limited prescaler" if limited else "")
+            await self.ctrl(link, 0x40, CH_WRITE_REG, CH_REG_DIVISOR << 8 | CH_REG_PRESCALER, div,
+                            what="CH34x WRITE_REG(line speed)")
+            if ver[0] >= 0x30:          # older chips have no LCR register; their default is 8N1
+                await self.ctrl(link, 0x40, CH_WRITE_REG, CH_REG_LCR2 << 8 | CH_REG_LCR, CH_LCR_8N1,
+                                what="CH34x WRITE_REG(8N1)")
         want = self.want_lines()
         if want is None:
             self.dtr = self.rts = False             # untouched; CDC devices start with both deasserted
@@ -768,6 +912,11 @@ class Bridge:
             await self.ctrl(link, 0x21, 0x22, bits, L.ctrl_if, what="SET_CONTROL_LINE_STATE")
         elif L.driver == CP210X:
             await self.ctrl(link, 0x41, CP_SET_MHS, 0x0300 | bits, L.ctrl_if, what="SET_MHS")
+        elif L.driver == FTDI:
+            await self.ctrl(link, 0x40, FT_SET_MODEM_CTRL, 0x0300 | bits, L.ctrl_if, what="FTDI SET_MODEM_CTRL")
+        elif L.driver == CH34X:         # active low
+            on = (CH_DTR if dtr else 0) | (CH_RTS if rts else 0)
+            await self.ctrl(link, 0x40, CH_MODEM_CTRL, ~on & 0xFFFF, 0, what="CH34x MODEM_CTRL")
         else:
             raise RuntimeError("the raw driver has no line control")
         self.dtr, self.rts = bool(dtr), bool(rts)
@@ -881,6 +1030,8 @@ class Bridge:
                     framing += f" nak={st['nak']} can={st['can']} junk={st['junk']}"
                 elif self.framing == "znp":
                     framing += f" junk={st['junk']}"
+            if self.layout is not None and self.layout.driver == FTDI:
+                framing += f" line_errors={st['line_errors']}"
             if self.keeper is not None:
                 framing += f" app_starts={st['app_starts']}"
             self.log.info("stats: ready=%s client=%s rx=%d tx=%d dropped_tx=%d sessions=%d restarts=%d "
@@ -979,12 +1130,13 @@ def build_parser():
     ap.add_argument("--vidpid", default="303a:1001")
     ap.add_argument("--serial", default="", help="match the device serial number too")
     ap.add_argument("--driver", choices=DRIVERS, default="auto",
-                    help="auto: cdc-acm if the device has a CDC data interface, cp210x for Silicon Labs, else raw")
+                    help="auto: cdc-acm if the device has a CDC data interface, else cp210x, ftdi or ch34x by USB "
+                         "vendor (Silicon Labs, FTDI, WCH), else raw")
     ap.add_argument("--baud", type=int, default=0,
                     help=f"line speed; default {BAUD_DEFAULT} (Z-Wave, Zigbee); native USB devices such as the "
                          "ESP32 USB-Serial/JTAG ignore it")
     ap.add_argument("--lines", choices=("auto", "on", "off"), default="auto",
-                    help="DTR/RTS at session start; auto: on for cp210x, untouched for cdc-acm")
+                    help="DTR/RTS at session start; auto: on for cp210x, ftdi and ch34x, untouched for cdc-acm")
     ap.add_argument("--dtr", dest="lines", action="store_const", const="on",
                     help="same as --lines on (asserting them reboots an ESP32-C6)")
     ap.add_argument("--framing", choices=("auto", *FRAMINGS, "none"), default="auto",

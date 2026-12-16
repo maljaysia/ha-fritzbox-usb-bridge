@@ -50,7 +50,7 @@ schema:
       serial: str?
       username: str
       password: password
-      driver: list(auto|cdc-acm|cp210x|raw)?
+      driver: list(auto|cdc-acm|cp210x|ftdi|ch34x|raw)?
       baud: int(300,4000000)?
       lines: list(auto|on|off)?
       framing: list(auto|hdlc|zwave|ezsp|znp|deconz|none)?

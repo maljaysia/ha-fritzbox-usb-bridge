@@ -129,11 +129,22 @@ The maximum message size is 8292 bytes. The box closes the connection on longer 
      - SET_LINE_CTL (`41 03`, `0x0800` = 8N1);
      - GET_FLOW / SET_FLOW (`c1 14` / `41 13`, 16 bytes), with CTS handshake and XON/XOFF off;
      - SET_MHS (`41 07`, `0x0303` = DTR and RTS on).
+   - **FTDI** (not tested on real hardware), like Linux `ftdi_sio`. Requests are `40 xx` with the port in wIndex: 0, or 1, 2, … on multi-port chips.
+     - The device descriptor's bcdDevice tells the chip family, which decides the line speed encoding;
+     - RESET (`40 00`), SET_LATENCY_TIMER (`40 09`, 16 ms), SET_DATA (`40 04`, `0x0008` = 8N1);
+     - SET_BAUD_RATE (`40 03`, divisor in wValue and wIndex), SET_FLOW_CTRL (`40 02`, none);
+     - SET_MODEM_CTRL (`40 01`, `0x0303` = DTR and RTS on).
+     - Every bulk IN packet starts with 2 status bytes (modem and line status), which the bridge strips.
+   - **CH340/CH341** (not tested on real hardware), like Linux `ch341`, with device-level requests:
+     - READ_VERSION (`c0 5f`), SERIAL_INIT (`40 a1`);
+     - READ_REG of the break register (`c0 95`): chips that stall it have a limited prescaler;
+     - WRITE_REG (`40 9a`) of the prescaler and divisor registers (`0x1312`), and of the LCR (`0x2518`, `0xc3` = 8N1) on chip version 0x30 and later;
+     - MODEM_CTRL (`40 a4`, inverted bits: `0xff9f` = DTR and RTS on).
 8. **Data.** Keep *depth* BULK_IN requests of 4096 bytes posted, and re-post each one as it completes. Send client data as BULK_OUT of up to 8192 bytes.
 9. **Health check.** Every 10 seconds, GET_DESCRIPTOR(device) as a cheap round trip through the box. The box answers it from its cache.
 10. **Clean stop.**
     - ABORT_ENDPOINT on IN and OUT.
-    - For CP210x, SET_MHS `0x0300` (DTR and RTS off) and IFC_ENABLE 0.
+    - For CP210x, SET_MHS `0x0300` (DTR and RTS off) and IFC_ENABLE 0. For FTDI, flow control off and DTR/RTS off. For CH34x, DTR/RTS off.
     - SOAP `DisconnectDevice`. The box then closes the TCP connection and frees the device.
 
 ## 7. Box quirks the bridge works around

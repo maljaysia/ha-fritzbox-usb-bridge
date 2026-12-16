@@ -22,7 +22,7 @@ The bridge speaks the protocol of the FRITZ!Box feature *USB-Fernanschluss* (USB
 | 6660 Cable | 8.51 | ESP32-C6 Super Mini running OpenThread RCP firmware (USB-Serial/JTAG, CDC-ACM), reached over WireGuard | In use with the OpenThread Border Router app since December 2026. Survives FRITZ!Box restarts with `restart_app` |
 | 7530 | 8.25 | Aeotec Z-Stick 7 (Z-Wave 700 series, CP2102N), same LAN as Home Assistant | In use with the Z-Wave JS app since December 2026. An existing Z-Wave network moved over with all its devices |
 
-Other combinations will probably work, but nobody has checked them yet. That includes every Zigbee stick: the bridge recognizes their protocols (EZSP, Z-Stack, deCONZ), and the setup follows the ZHA and Zigbee2MQTT documentation, but it has not run with a real one. Reports are welcome, whether it worked or not.
+Other combinations will probably work, but nobody has checked them yet. That includes every Zigbee stick: the bridge recognizes their protocols (EZSP, Z-Stack, deCONZ), and the setup follows the ZHA and Zigbee2MQTT documentation, but it has not run with a real one. It also includes every device with an FTDI or CH340/CH341 chip: those drivers follow the Linux kernel's and pass tests against a simulated chip, but have not met a real one yet. Reports are welcome, whether it worked or not.
 
 ## Installation
 
@@ -36,8 +36,9 @@ The app runs on 64-bit Home Assistant OS and Supervised installations (aarch64, 
 
 ## Limitations
 
-- **Supported devices.** Only USB serial devices that use bulk transfers with a CDC-ACM or Silicon Labs CP210x chip. That covers ESP32 USB-Serial/JTAG, nRF52840 dongles, and many Z-Wave and Zigbee sticks.
-  - FTDI, CH34x and PL2303 chips need drivers that the bridge does not have yet.
+- **Supported devices.** Only USB serial devices that use bulk transfers with a CDC-ACM, Silicon Labs CP210x, FTDI or WCH CH340/CH341 chip. That covers ESP32 USB-Serial/JTAG, nRF52840 dongles, and many Z-Wave and Zigbee sticks.
+  - The FTDI and CH34x drivers are new and not tested yet with real hardware.
+  - PL2303 chips need a driver that the bridge does not have yet.
   - The FRITZ!Box does not offer USB storage, printers or audio this way.
 - **One computer per device.** The FRITZ!Box gives each device to one computer at a time, and the bridge serves one client app per device.
 - **Latency.** Every USB transfer crosses the network.
@@ -111,7 +112,7 @@ echo '{"devices": []}' > /tmp/options.json
 python3 aura_bridge/run.py /tmp/options.json --web 127.0.0.1:8099
 ```
 
-The tests run the bridge against a simulated FRITZ!Box (`tests/fake_aura_box.py`). The simulator imitates an ESP32-C6 and a CP2102N Z-Wave controller. It binds TCP ports 2066 and 49000 on `127.0.0.1`, plus `127.0.0.2` and `127.0.0.3` for the multi-device test, which runs on Linux only.
+The tests run the bridge against a simulated FRITZ!Box (`tests/fake_aura_box.py`). The simulator imitates an ESP32-C6 and a Z-Wave controller behind a CP2102N, FT232R or CH340. The FT232R and CH340 profiles mirror what the Linux drivers expect from those chips; they are no substitute for real hardware. It binds TCP ports 2066 and 49000 on `127.0.0.1`, plus `127.0.0.2` and `127.0.0.3` for the multi-device test, which runs on Linux only.
 
 ## Disclaimer
 

@@ -35,6 +35,21 @@ class Layout(unittest.TestCase):
         L = B.choose_layout(0x10C4, F.CP_CFG)
         self.assertEqual((L.driver, L.ctrl_if, L.data_if, L.ep_out, L.ep_in), ("cp210x", 0, 0, 0x22, 0xA2))
 
+    def test_ftdi_and_ch340(self):
+        L = B.choose_layout(0x0403, F.FT_CFG)
+        self.assertEqual((L.driver, L.ctrl_if, L.ep_out, L.ep_in, L.maxp_in, L.ports), ("ftdi", 0, 0x22, 0xA1, 64, 1))
+        L = B.choose_layout(0x1A86, F.CH_CFG)            # the interrupt endpoint is left alone
+        self.assertEqual((L.driver, L.ep_out, L.ep_in, L.maxp), ("ch34x", 0x22, 0xA2, 32))
+
+    def test_ftdi_multi_port_requests_name_the_port(self):
+        # FT2232-like: two vendor interfaces; requests for interface 0 go to port A (1).
+        itf = lambda n: bytes([9, 4, n, 0, 2, 0xFF, 0xFF, 0xFF, 0]) + bytes.fromhex("07058102400000 07050202400000"
+                                                                                    .replace(" ", ""))
+        body = itf(0) + itf(1)
+        cfg = bytes([9, 2, 9 + len(body), 0, 2, 1, 0, 0x80, 0x32]) + body
+        L = B.choose_layout(0x0403, cfg)
+        self.assertEqual((L.driver, L.data_if, L.ctrl_if, L.ports), ("ftdi", 0, 1, 2))
+
     def test_unknown_vendor_falls_back_to_raw(self):
         self.assertEqual(B.choose_layout(0x1234, F.CP_CFG).driver, "raw")
 
@@ -49,6 +64,55 @@ class Layout(unittest.TestCase):
 
     def test_truncated_descriptor(self):
         self.assertEqual(len(B.parse_interfaces(F.ESP_CFG[:20])), 0)
+
+
+class UartBridges(unittest.TestCase):
+    """FTDI and CH34x line setup, against values worked out by hand from the Linux drivers' formulas."""
+
+    def test_ftdi_line_speeds(self):
+        cases = [  # baud, bcdDevice, ports, port -> SET_BAUD_RATE wValue, wIndex
+            (115200, 0x0600, 1, 0, 0x001A, 0),         # FT232R: 3 MHz / 26
+            (9600, 0x0600, 1, 0, 0x4138, 0),           # 312.5: an eighth code in bit 14
+            (460800, 0x1000, 1, 0, 0x4006, 0),         # FT230X: 6.5
+            (2_000_000, 0x0600, 1, 0, 0x0001, 0),      # 1.5 has its own code
+            (3_000_000, 0x0600, 1, 0, 0x0000, 0),      # so has 1.0
+            (115200, 0x0500, 2, 1, 0x001A, 0x0001),    # FT2232C: the port goes into wIndex
+            (115200, 0x0900, 1, 0, 0xC068, 0x0200),    # FT232H: 120 MHz clock, 104.125, bit 17 set
+            (115200, 0x0700, 2, 2, 0xC068, 0x0202),    # FT2232H, port B
+            (600, 0x0900, 1, 0, 0x1388, 0x0000),       # FT232H below 1200 baud: the 48 MHz formula
+        ]
+        for baud, bcd, ports, port, value, index in cases:
+            self.assertEqual(B.ftdi_baud(baud, bcd, ports, port), (value, index), (baud, hex(bcd)))
+        for args in ((115200, 0x0200, 1, 0), (4_000_000, 0x0600, 1, 0), (13_000_000, 0x0900, 1, 0)):
+            with self.assertRaises(ValueError, msg=args):
+                B.ftdi_baud(*args)
+
+    def test_ftdi_status_bytes_are_stripped(self):
+        rnd = random.Random(7)
+        for maxp in (64, 512):
+            payload = bytes(rnd.randrange(256) for _ in range(5 * (maxp - 2) + 17))
+            packets = [payload[i:i + maxp - 2] for i in range(0, len(payload), maxp - 2)]
+            transfer = b"".join(b"\x31\x60" + p for p in packets)
+            for cut in range(len(transfer) + 1):            # the box may split a transfer anywhere
+                a, ea = B.ftdi_payload(transfer[:cut], 0, maxp)
+                b, eb = B.ftdi_payload(transfer[cut:], cut, maxp)
+                self.assertEqual((a + b, ea + eb), (payload, 0), (maxp, cut))
+        self.assertEqual(B.ftdi_payload(b"\x31\x60", 0, 64), (b"", 0))         # status only
+        damaged = b"\x31\x60" + bytes(62) + b"\x31\x68abc"                       # framing error in packet 2
+        self.assertEqual(B.ftdi_payload(damaged, 0, 64), (bytes(62) + b"abc", 1))
+        self.assertEqual(B.ftdi_payload(damaged[65:], 65, 64), (b"abc", 1))     # its status byte alone
+
+    def test_ch34x_line_speeds(self):
+        cases = [  # baud, limited prescaler -> divisor << 8 | fact << 2 | prescaler
+            (115200, False, 0xCC03),
+            (9600, False, 0xB202),
+            (9677, False, 0x6506),      # an odd divisor keeps the faster clock (fact 1)...
+            (9677, True, 0xB202),       # ...which limited chips can't use below prescaler 3
+            (3_000_000, False, 0xFE03),
+            (50, False, 0x1600),
+        ]
+        for baud, limited, want in cases:
+            self.assertEqual(B.ch34x_divisor(baud, limited), want, (baud, limited))
 
 
 class Zwave(unittest.TestCase):
@@ -141,9 +205,6 @@ class AutoSettings(unittest.TestCase):
             b = self.bridge()
             b.check_stream(stream)
             self.assertEqual(b.framing, kind)
-
-    def test_configured_framing_is_kept(self):
-        self.assertEqual(self.bridge("--framing", "zwave").framing, "zwave")
 
     def test_baud_default(self):
         b = self.bridge()

@@ -22,7 +22,7 @@ import fake_aura_box as F  # noqa: E402
 import run  # noqa: E402
 import webui  # noqa: E402
 
-VIDPID = {"esp32c6": "303a:1001", "cp2102n": "10c4:ea60"}
+VIDPID = {"esp32c6": "303a:1001", "cp2102n": "10c4:ea60", "ft232r": "0403:6001", "ch340": "1a86:7523"}
 logging.getLogger("aura-bridge").addHandler(logging.NullHandler())  # keep test output clean
 
 
@@ -62,6 +62,22 @@ async def zwave_transact(port, cmd):
         while not any(k == "frame" for k, _, _ in seen):
             seen += dec.feed(await asyncio.wait_for(r.read(4096), 5))
         w.write(bytes([P.ZW_ACK]))
+        await w.drain()
+        return seen
+    finally:
+        w.close()
+
+
+async def zwave_burst(port, cmds):
+    """Send several requests in one write and collect the replies: long enough to span USB packets."""
+    r, w = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        w.write(b"".join(P.zwave_frame(c) for c in cmds))
+        await w.drain()
+        dec, seen = P.ZwaveDecoder(), []
+        while sum(k == "frame" for k, _, _ in seen) < len(cmds):
+            seen += dec.feed(await asyncio.wait_for(r.read(4096), 5))
+        w.write(bytes([P.ZW_ACK]) * len(cmds))
         await w.drain()
         return seen
     finally:
@@ -142,6 +158,59 @@ class BridgeEndToEnd(unittest.TestCase):
         self.assertEqual(ctrl[-2:], [("0x41", "0x7", "0x300", ""), ("0x41", "0x0", "0x0", "")])  # clean close
         self.assertEqual([e["pipe"] for e in s.of("ep_reset")], ["0x22", "0xa2"])
         self.assertEqual(len(s.of("soap", action="DisconnectDevice")), 1)
+        self.assertFalse(s.of("uart-misconfigured"))
+        self.assertEqual(s.bridge.stats["frames_ok"], 1)
+
+    def test_ftdi_zwave(self):
+        s = Session("ft232r", extra=["--framing", "zwave", "--depth", "4"])
+
+        async def body(s):
+            await until(lambda: s.bridge.ready, 10, "session")
+            return await zwave_burst(s.port, [0x07, 0x07, 0x20])   # replies longer than one 64-byte packet
+
+        seen = self.run_session(s, body)
+        frames = [raw for k, ok, raw in seen if k == "frame"]
+        self.assertEqual(len(frames), 3)
+        self.assertTrue(all(ok for k, ok, _ in seen if k == "frame"))
+        self.assertFalse([k for k, _, _ in seen if k not in ("frame", "ack")])     # no status bytes leaked
+        self.assertEqual(frames[2][4:8].hex(), "c0ffee42")
+        ctrl = [(e["req"], e["val"], e["idx"]) for e in s.of("control") if e["bm"] == "0x40"]
+        self.assertEqual(ctrl[:6], [
+            ("0x0", "0x0", 0),                  # RESET
+            ("0x9", "0x10", 0),                 # SET_LATENCY_TIMER 16 ms
+            ("0x4", "0x8", 0),                  # SET_DATA 8N1
+            ("0x3", "0x1a", 0),                 # SET_BAUD_RATE 115200 (divisor 26)
+            ("0x2", "0x0", 0),                  # SET_FLOW_CTRL none
+            ("0x1", "0x303", 0),                # SET_MODEM_CTRL DTR+RTS
+        ])
+        self.assertEqual(ctrl[-2:], [("0x2", "0x0", 0), ("0x1", "0x300", 0)])     # clean close
+        self.assertFalse(s.of("uart-misconfigured"))
+        st = s.bridge.stats
+        self.assertEqual((st["frames_ok"], st["frames_bad"], st["junk"], st["line_errors"]), (3, 0, 0, 0))
+        self.assertIn("chip 0x0600", str(s.bridge.layout))
+        self.assertTrue([e for e in s.of("bulk_in_split") if e["packets"] >= 2])  # status bytes mid-transfer
+
+    def test_ch340_zwave(self):
+        # The READ_REG stall marks a chip with a limited prescaler; 115200 baud doesn't need it.
+        s = Session("ch340", stall=0x95, extra=["--framing", "zwave", "--depth", "4"])
+
+        async def body(s):
+            await until(lambda: s.bridge.ready, 10, "session")
+            return await zwave_transact(s.port, 0x20)
+
+        seen = self.run_session(s, body)
+        frame = next(raw for k, ok, raw in seen if k == "frame" and ok)
+        self.assertEqual(frame[4:8].hex(), "c0ffee42")
+        ctrl = [(e["bm"], e["req"], e["val"], e["idx"]) for e in s.of("control") if e["bm"] in ("0x40", "0xc0")]
+        self.assertEqual(ctrl[:6], [
+            ("0xc0", "0x5f", "0x0", 0),          # READ_VERSION (0x31)
+            ("0x40", "0xa1", "0x0", 0),          # SERIAL_INIT
+            ("0xc0", "0x95", "0x5", 0),          # READ_REG(break): stalled
+            ("0x40", "0x9a", "0x1312", 0xCC83),  # prescaler 0x83, divisor 0xCC: 115200
+            ("0x40", "0x9a", "0x2518", 0xC3),    # LCR 8N1
+            ("0x40", "0xa4", "0xff9f", 0),       # MODEM_CTRL DTR+RTS (active low)
+        ])
+        self.assertEqual(ctrl[-1], ("0x40", "0xa4", "0xffff", 0))                # clean close
         self.assertFalse(s.of("uart-misconfigured"))
         self.assertEqual(s.bridge.stats["frames_ok"], 1)
 
