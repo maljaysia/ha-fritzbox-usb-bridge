@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Minimal Home Assistant Supervisor API client: read another app's state, and start it.
+
+Inside a Home Assistant app the Supervisor API is reached over the app's own Unix socket, given in
+SUPERVISOR_SOCKET; the socket identifies the app, so no token is sent. Supervisor versions without
+that socket get the older TCP API at http://supervisor with the SUPERVISOR_TOKEN instead (Supervisor
+now warns about TCP use and will drop it). Reading an app's info needs `hassio_api: true`; starting
+another app also needs `hassio_role: manager` in the calling app's config.yaml.
+"""
+import http.client
+import json
+import os
+import socket
+
+
+class Error(Exception):
+    """A failed call. status is the HTTP status for answers from the Supervisor, 0 when there is no
+    Supervisor to ask, None for network errors."""
+
+    def __init__(self, msg, status=None):
+        super().__init__(msg)
+        self.status = status
+
+
+class _UnixConnection(http.client.HTTPConnection):
+    def __init__(self, path, timeout):
+        super().__init__("supervisor", timeout=timeout)
+        self.unix_path = path
+
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        try:
+            s.connect(self.unix_path)
+        except OSError:
+            s.close()
+            raise
+        self.sock = s
+
+
+def _connection(timeout):
+    path, token = os.environ.get("SUPERVISOR_SOCKET"), os.environ.get("SUPERVISOR_TOKEN")
+    if path:
+        return _UnixConnection(path, timeout), {}
+    if token:
+        return http.client.HTTPConnection("supervisor", timeout=timeout), {"Authorization": f"Bearer {token}"}
+    raise Error("no SUPERVISOR_SOCKET or SUPERVISOR_TOKEN: not running as a Home Assistant app", 0)
+
+
+def _call(method, path, timeout):
+    conn, headers = _connection(timeout)
+    try:
+        conn.request(method, path, body=b"" if method == "POST" else None, headers=headers)
+        r = conn.getresponse()
+        status, text = r.status, r.read().decode(errors="replace")
+    except (OSError, http.client.HTTPException) as e:
+        raise Error(f"{e.__class__.__name__}: {e}") from None
+    finally:
+        conn.close()
+    try:
+        d = json.loads(text or "{}")
+    except ValueError:
+        d = None
+    if not isinstance(d, dict):
+        d = {}
+    if status != 200:
+        raise Error(f"HTTP {status}: {(d.get('message') or text).strip()[:200]}", status)
+    if d.get("result") != "ok":
+        raise Error(d.get("message") or "Supervisor reported an error", status)
+    return d.get("data") or {}
+
+
+def app_state(slug, timeout=10):
+    """startup, started, stopping, stopped, error (crashed) or unknown."""
+    return _call("GET", f"/addons/{slug}/info", timeout).get("state", "unknown")
+
+
+def start_app(slug, timeout=180):
+    """Returns once the app has started (the Supervisor waits for its startup)."""
+    _call("POST", f"/addons/{slug}/start", timeout)

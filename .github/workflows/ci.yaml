@@ -30,4 +30,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker build -t aura-bridge-test ./aura_bridge
-      - run: docker run --rm --entrypoint python3 aura-bridge-test -I -c "import sys; sys.path.insert(0, '/app'); import aura_bridge, run, zwave_probe, spinel_probe, check_box_login; print('imports ok')"
+      - run: docker run --rm --entrypoint python3 aura-bridge-test -I -c "import sys; sys.path.insert(0, '/app'); import aura_bridge, run, supervisor_api, zwave_probe, spinel_probe, check_box_login; print('imports ok')"

@@ -9,12 +9,14 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import aura_bridge as B  # noqa: E402
 
-OPTIONAL = ("serial", "driver", "baud", "depth", "lines", "framing")
+OPTIONAL = ("serial", "driver", "baud", "depth", "lines", "framing", "restart_app")
+SLUG = re.compile(r"^[a-z0-9_]{1,64}$")
 
 
 def device_argv(d):
@@ -22,7 +24,7 @@ def device_argv(d):
     for k in OPTIONAL:
         v = d.get(k)
         if v not in (None, ""):
-            argv += [f"--{k}", str(v)]
+            argv += [f"--{k.replace('_', '-')}", str(v)]
     return argv
 
 
@@ -41,6 +43,9 @@ def main():
         if not d.get("username") or not d.get("password"):
             sys.exit(f"Device '{d['name']}': set username and password, a FRITZ!Box user with the "
                      "'FRITZ!Box Einstellungen' right (needed for ConnectDevice and the off/on recovery).")
+        if d.get("restart_app") and not SLUG.match(d["restart_app"]):
+            sys.exit(f"Device '{d['name']}': restart_app must be an app slug such as "
+                     "core_openthread_border_router or core_zwave_js.")
 
     logging.basicConfig(level=logging.DEBUG if o.get("verbose") else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -50,7 +55,8 @@ def main():
         a = parser.parse_args(device_argv(d))
         bridges.append(B.Bridge(a, (d["username"], d["password"])))
         B.log.info("device %s: box %s, %s, listen %s, %s", d["name"], a.box, a.vidpid, a.listen,
-                   f"driver {a.driver}, {a.baud} baud, lines {a.lines}, framing {a.framing}, depth {a.depth}")
+                   f"driver {a.driver}, {a.baud} baud, lines {a.lines}, framing {a.framing}, depth {a.depth}"
+                   + (f", restart app {a.restart_app}" if a.restart_app else ""))
     B.log.info("aura-bridge starting %d bridge(s) (pid %d)", len(bridges), os.getpid())
     asyncio.run(B.run_bridges(bridges))
 

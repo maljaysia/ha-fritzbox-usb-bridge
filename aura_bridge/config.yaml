@@ -16,6 +16,12 @@ startup: services
 # Allow the clean shutdown (abort endpoints, DisconnectDevice) to finish.
 timeout: 30
 
+# Supervisor API, only for `restart_app`: read that app's state and start it
+# again after it crashed while its device was away. Starting another app
+# needs the manager role.
+hassio_api: true
+hassio_role: manager
+
 # No TCP health check on the listen ports: a bridge serves one client at a
 # time, and a probe would replace the real client's connection.
 
@@ -27,6 +33,7 @@ options:
       password: ""
       vidpid: "303a:1001"
       listen: "127.0.0.1:6638"
+      restart_app: core_openthread_border_router
   verbose: false
 
 schema:
@@ -43,4 +50,5 @@ schema:
       lines: list(auto|on|off)?
       framing: list(hdlc|zwave|none)?
       depth: int(1,256)?
+      restart_app: str?
   verbose: bool

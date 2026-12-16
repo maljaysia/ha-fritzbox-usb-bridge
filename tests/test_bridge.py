@@ -178,6 +178,32 @@ class BridgeEndToEnd(unittest.TestCase):
         self.run_session(s, body)
         self.assertFalse(s.of("soap", action="ConnectDevice"))
 
+    def test_crashed_app_is_started_when_device_is_back(self):
+        s = Session("esp32c6", extra=["--restart-app", "core_test"])
+        api = F.FakeSupervisor(B.supervisor_api.Error, "error")
+        k = s.bridge.keeper
+        k.api = api
+        k.IDLE, k.CONFIRM, k.AFTER_START, k.POLL_IDLE = 0.3, 0.2, 0.3, 0.05
+
+        async def body(s):
+            await until(lambda: "start" in api.calls, 10, "app start")
+            api.states = ["started"]
+            _, w = await asyncio.open_connection("127.0.0.1", s.port)   # the started app connects
+            try:
+                await until(lambda: s.bridge.client is not None, 5, "client")
+                n = len(api.calls)
+                await asyncio.sleep(1.0)
+                return len(api.calls) - n
+            finally:
+                w.close()
+
+        calls_while_connected = self.run_session(s, body)
+        self.assertEqual(api.calls.count("start"), 1)
+        self.assertGreaterEqual(api.calls.index("start"), 3)    # probe, then two checks saw "error"
+        self.assertEqual(calls_while_connected, 0)               # no polling while the app is connected
+        self.assertEqual(s.bridge.stats["app_starts"], 1)
+        self.assertEqual(k.starts, 0)                            # reset when the app connected
+
 
 class MultiDevice(unittest.TestCase):
     def setUp(self):

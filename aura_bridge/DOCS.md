@@ -26,6 +26,10 @@ Do this on every FRITZ!Box with a device plugged in.
 2. Under *System → FRITZ!Box-Benutzer*, create a user for this app. Give it the right *FRITZ!Box Einstellungen* (*FRITZ!Box settings*) and turn off its internet access.
    - The right is required to connect a device.
    - The automatic recovery also uses it to switch USB-Fernanschluss off and on.
+3. Recommended: turn on the FRITZ!Box two-factor authentication. Under *System → FRITZ!Box-Benutzer → Anmeldung im Heimnetz*, enable *Ausführung bestimmter Einstellungen und Funktionen zusätzlich bestätigen*.
+   - Security-sensitive changes then need a second confirmation, for example a button press on the FRITZ!Box or a code from an authenticator app. Examples are new users and port sharing.
+   - USB-Fernanschluss needs no confirmation. Connecting a device and switching USB-Fernanschluss off and on keep working.
+   - So the right from step 2 is much less dangerous: someone who learns the app's password still can't make those changes.
 
 The FRITZ!Box offers a device only while it is plugged in. You can configure the app first and plug the device in later.
 
@@ -46,6 +50,7 @@ The FRITZ!Box offers a device only while it is plugged in. You can configure the
 | `lines` | no | DTR/RTS at session start. `auto` (default) sets them for `cp210x`, as Linux does when a program opens the port. It leaves them alone for `cdc-acm`, because an ESP32 resets when they change. `on` and `off` force a state. |
 | `framing` | no | A passive check of the device's output, counted in the log: `hdlc` (default, Thread/Spinel), `zwave` (Z-Wave Serial API) or `none`. |
 | `depth` | no | USB read requests kept queued on the FRITZ!Box. Default 64. 16 is plenty for Z-Wave. |
+| `restart_app` | no | The app that uses this device, for example `core_openthread_border_router` or `core_zwave_js`. If it crashed while the device was away, the bridge starts it again once the device is back. See "When the FRITZ!Box restarts" below. You find an app's name (its *slug*) in the address of its page in Home Assistant. |
 
 `verbose` turns on debug logging.
 
@@ -70,6 +75,7 @@ devices:
     password: "your password"
     vidpid: "303a:1001"
     listen: 127.0.0.1:6638
+    restart_app: core_openthread_border_router
 verbose: false
 ```
 
@@ -88,6 +94,7 @@ devices:
     baud: 115200
     framing: zwave
     depth: 16
+    restart_app: core_zwave_js
 verbose: false
 ```
 
@@ -112,6 +119,7 @@ stats: ready=True client=True rx=992184 tx=618545 dropped_tx=0 sessions=1 restar
 - `zwave nak/can/junk`: the stick rejected frames, or sent bytes outside any frame. Rising `junk` usually means a wrong `baud`.
 - `in_low`: the fewest queued read requests seen in the last minute, out of `depth`. Values near 0 mean the box can't keep up.
 - `health rtt`: round-trip time of a USB request to the FRITZ!Box.
+- `app_starts`: how often the bridge started the `restart_app` app again. Shown only when `restart_app` is set.
 
 The image also has small probe tools. You can run them from a shell on the host, for example the *Advanced SSH & Web Terminal* app with protection mode off. Stop the app that uses the device first, because a probe replaces its connection.
 
@@ -131,6 +139,22 @@ docker exec $C python3 /app/spinel_probe.py 127.0.0.1:6638
 - **Takeover.** If another computer holds the device for more than 60 seconds, the app takes it over the same way. This also covers the case where Home Assistant's own IP address has changed.
 - **Clean stop.** When the app stops, it releases every device properly.
 
+### When the FRITZ!Box restarts
+
+While the FRITZ!Box restarts, for example after an update, its devices are gone for a few minutes. The bridge reconnects by itself afterwards. The apps that use the devices usually don't survive the outage:
+
+- The OpenThread Border Router app exits a few seconds after every start when its radio does not answer.
+- Home Assistant's watchdog restarts a crashed app at most 10 times in 30 minutes. A restart of the FRITZ!Box takes longer than those 10 attempts last. After that the app stays stopped, and your Thread devices stay unavailable.
+
+Set `restart_app` to prevent this. Once the device is back, the bridge checks that app. It starts the app if all of these are true:
+
+- the device has been connected for 30 seconds and no app has connected to its port;
+- Home Assistant reports the app as crashed (state *error*) on two checks 15 seconds apart. The second check lets a watchdog restart that is already under way go first.
+
+The bridge leaves an app alone that you stopped yourself. If an app crashes 3 times in a row although its device is connected, the bridge gives up and logs an error until that app connects again.
+
+To start other apps, the bridge needs the Supervisor role *manager*. That is why Home Assistant shows this app with a lower security rating. The bridge uses that role only to read the state of the `restart_app` apps and to start them.
+
 ## Troubleshooting
 
 | Symptom | Likely cause |
@@ -139,4 +163,5 @@ docker exec $C python3 /app/spinel_probe.py 127.0.0.1:6638
 | `device … not offered by the box` | The device is not plugged in, *Andere (z. B. Scanner)* is off, or `vidpid`/`serial` don't match. The FRITZ!Box page *USB-Fernanschluss* lists the devices it offers. |
 | `ConnectDevice: HTTP 401` | Wrong username or password, or the user lacks *FRITZ!Box Einstellungen*. |
 | `cannot listen on 172.30.32.1:…` | The address is wrong for your installation. Use `127.0.0.1` and an app on the host network, or check the address of the `hassio` network interface. |
+| `restart_app …: HTTP 404 …; not watching it` | No app with that slug is installed. Check the name in the address of the app's page. |
 | The client app connects but gets no answers | The wrong `baud` for a UART bridge, the wrong `driver`, or another app connected to the same port. |

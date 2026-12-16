@@ -214,6 +214,26 @@ class Box:
         await asyncio.gather(*(s.serve_forever() for s in self.servers))
 
 
+class FakeSupervisor:
+    """Stands in for aura_bridge's supervisor_api module: app states to report, in order (the last one
+    repeats; an exception is raised instead of returned), and a log of the calls."""
+
+    def __init__(self, error_cls, *states):
+        self.Error = error_cls
+        self.states = list(states)
+        self.calls = []
+
+    def app_state(self, slug):
+        self.calls.append("state")
+        s = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+        if isinstance(s, Exception):
+            raise s
+        return s
+
+    def start_app(self, slug):
+        self.calls.append("start")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--ip", default="127.0.0.2")

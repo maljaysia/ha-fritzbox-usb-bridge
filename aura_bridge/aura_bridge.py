@@ -35,6 +35,7 @@ from collections import Counter
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import aura_proto as P  # noqa: E402
 import fritz_web  # noqa: E402
+import supervisor_api  # noqa: E402
 from aura_soap import Aura, load_cred  # noqa: E402
 
 log = logging.getLogger("aura-bridge")
@@ -133,6 +134,90 @@ def choose_layout(vid, cfg, driver="auto"):
     return Layout(driver, ctrl_if, itf["num"], o, n, min(maxp_o, maxp_i))
 
 
+class AppKeeper:
+    """Starts the app that uses a device again when it crashed while the device was away (--restart-app).
+
+    Without its device, an app such as the OpenThread Border Router exits within seconds of every start.
+    Home Assistant's watchdog restarts a crashed app at most 10 times in 30 minutes, which a FRITZ!Box
+    reboot of a few minutes uses up, and then the app stays down. The keeper starts it only when:
+    - the device is connected and no client has connected for IDLE seconds, and
+    - the Supervisor reports the app in state "error" (crashed) on two checks CONFIRM seconds apart,
+      so that a watchdog restart in progress goes first.
+    An app that was stopped on purpose (state "stopped") is left alone. After MAX_STARTS starts without
+    the app connecting, the keeper gives up until a client connects again.
+    """
+    IDLE = 30
+    CONFIRM = 15
+    AFTER_START = 120
+    MAX_STARTS = 3
+    POLL_IDLE = 2           # local check of the bridge state, no API call
+    POLL_RUNNING = 60       # app running but not connected (still starting, or using another port)
+    POLL_STOPPED = 300
+    POLL_API_ERROR = 60
+
+    def __init__(self, slug, log, api=supervisor_api):
+        self.slug, self.log, self.api = slug, log, api
+        self.starts = 0             # starts since a client last connected
+        self.suspect = False        # the last check saw state "error"
+        self.gave_up = False
+        self.api_error = None       # last API error text, logged once
+
+    def connected(self):
+        """A client connected: the app works again."""
+        self.starts, self.suspect, self.gave_up = 0, False, False
+
+    def _api_failed(self, what, e):
+        if str(e) != self.api_error:
+            self.api_error = str(e)
+            self.log.warning("app %s: %s failed: %s", self.slug, what, e)
+
+    async def probe(self):
+        """Check once that the app exists and the API is usable: True, False (give up), or None (retry)."""
+        try:
+            state = await blocking(self.api.app_state, self.slug)
+        except self.api.Error as e:
+            if e.status is not None and e.status < 500:
+                self.log.error("restart_app %s: %s; not watching it", self.slug, e)
+                return False
+            self._api_failed("reading the state", e)
+            return None
+        self.api_error = None
+        self.log.info("watching app %s (now %s): it is started again if it crashes while the device is away",
+                      self.slug, state)
+        return True
+
+    async def check(self):
+        """One check while the device is connected and idle; returns the seconds until the next one."""
+        try:
+            state = await blocking(self.api.app_state, self.slug)
+        except self.api.Error as e:
+            self._api_failed("reading the state", e)
+            return self.POLL_API_ERROR
+        self.api_error = None
+        if state != "error":
+            self.suspect = False
+            return self.POLL_STOPPED if state == "stopped" else self.POLL_RUNNING
+        if not self.suspect:
+            self.suspect = True
+            return self.CONFIRM
+        self.suspect = False
+        if self.starts >= self.MAX_STARTS:
+            if not self.gave_up:
+                self.gave_up = True
+                self.log.error("app %s keeps crashing although the device is connected; gave up after %d starts. "
+                               "Check that app's log.", self.slug, self.starts)
+            return self.POLL_STOPPED
+        self.starts += 1
+        self.log.warning("app %s has crashed (state error) and is not connected, but the device is back; "
+                         "starting it (%d/%d)", self.slug, self.starts, self.MAX_STARTS)
+        try:
+            await blocking(self.api.start_app, self.slug)
+            self.log.info("app %s started", self.slug)
+        except self.api.Error as e:
+            self.log.warning("starting app %s failed: %s", self.slug, e)
+        return self.AFTER_START
+
+
 class Link:
     """One AURA data connection: a reader task, futures for request/response, a callback for the rest."""
 
@@ -225,6 +310,8 @@ class Bridge:
         self.in_errors = []             # monotonic times of recent bulk IN errors
         self.waiting_for = None         # why we can't connect (logged once, then every 10 min), or None
         self.waiting_since = self.waiting_logged = 0.0
+        self.ready_since = self.client_gone = 0.0
+        self.keeper = AppKeeper(a.restart_app, self.log) if a.restart_app else None
 
     # ---------- control plane (blocking helpers, run in an executor) ----------
     def find_device(self):
@@ -347,6 +434,8 @@ class Bridge:
         else:
             self.log.info("client connected: %s", peer)
         self.client = writer
+        if self.keeper is not None:
+            self.keeper.connected()
         try:
             while True:
                 data = await reader.read(4096)
@@ -364,6 +453,7 @@ class Bridge:
         finally:
             if self.client is writer:
                 self.client = None
+                self.client_gone = time.monotonic()
                 self.log.info("client disconnected: %s", peer)
             writer.close()
 
@@ -447,6 +537,7 @@ class Bridge:
             for _ in range(self.a.depth):
                 self.post_in()
             self.ready = True
+            self.ready_since = time.monotonic()
             self.stats["sessions"] += 1
             self.log.info("session up: handle %s, device id %d, max_out %d, from %s, %d baud, dtr=%d rts=%d",
                           self.handle, ack["id"], self.max_out, self.our_ip, self.a.baud, self.dtr, self.rts)
@@ -645,6 +736,34 @@ class Bridge:
         finally:
             writer.close()
 
+    def idle_for(self):
+        """Seconds the device has been connected without a client, or None if it isn't, or a client is there."""
+        if not self.ready or self.client is not None:
+            return None
+        return time.monotonic() - max(self.ready_since, self.client_gone)
+
+    async def keep_app(self):
+        k = self.keeper
+        while not self.stop.is_set():
+            ok = await k.probe()
+            if ok is not None:
+                break
+            await self.sleep(k.POLL_API_ERROR)
+        if not ok:
+            return
+        while not self.stop.is_set():
+            idle = self.idle_for()
+            if idle is None or idle < k.IDLE:
+                if idle is None:
+                    k.suspect = False
+                await self.sleep(k.POLL_IDLE)
+                continue
+            starts = k.starts
+            delay = await k.check()
+            if k.starts > starts:
+                self.stats["app_starts"] += 1
+            await self.sleep(delay)
+
     async def stats_task(self):
         while not self.stop.is_set():
             await self.sleep(self.a.stats_interval)
@@ -659,6 +778,8 @@ class Bridge:
                 framing = f" {self.a.framing} ok={st['frames_ok']} bad={st['frames_bad']}"
                 if self.a.framing == "zwave":
                     framing += f" nak={st['nak']} can={st['can']} junk={st['junk']}"
+            if self.keeper is not None:
+                framing += f" app_starts={st['app_starts']}"
             self.log.info("stats: ready=%s client=%s rx=%d tx=%d dropped_tx=%d sessions=%d restarts=%d "
                           "in_errors=%d%s in_low=%s/%d; %s",
                           self.ready, self.client is not None, st["rx"], st["tx"], st["dropped_tx"],
@@ -685,6 +806,7 @@ class Bridge:
             control = await asyncio.start_server(self.on_control, chost, int(cport))
             self.log.info("control port on %s", self.a.control)
         stats = asyncio.create_task(self.stats_task())
+        keeper = asyncio.create_task(self.keep_app()) if self.keeper is not None else None
         backoff = 2
         while not self.stop.is_set():
             started = time.monotonic()
@@ -704,6 +826,8 @@ class Bridge:
         if control is not None:
             control.close()
         stats.cancel()
+        if keeper is not None:
+            keeper.cancel()
         if self.client is not None:
             self.client.close()
         self.log.info("stopped")
@@ -763,6 +887,10 @@ def build_parser():
     ap.add_argument("--depth", type=int, default=64,
                     help="bulk IN requests kept queued on the box; every short packet from the device completes "
                          "one, and an ESP32 USB-Serial-JTAG drops bytes when the queue runs dry for ~50 ms")
+    ap.add_argument("--restart-app", default="", metavar="SLUG",
+                    help="Home Assistant app that uses this device (e.g. core_openthread_border_router): start it "
+                         "again if it crashed while the device was away and the watchdog gave up. Needs the "
+                         "Supervisor API (SUPERVISOR_TOKEN, hassio_role manager)")
     ap.add_argument("--health-interval", type=float, default=10)
     ap.add_argument("--health-timeout", type=float, default=10)
     ap.add_argument("--soap-timeout", type=float, default=10)

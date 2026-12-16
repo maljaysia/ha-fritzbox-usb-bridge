@@ -17,7 +17,7 @@ The bridge speaks the protocol of the FRITZ!Box feature *USB-Fernanschluss* (USB
 
 | FRITZ!Box | FRITZ!OS | Device | Status |
 |---|---|---|---|
-| 6660 Cable | 8.51 | ESP32-C6 running OpenThread RCP firmware (USB-Serial/JTAG, CDC-ACM), reached over WireGuard | In use with the OpenThread Border Router app since December 2026 |
+| 6660 Cable | 8.51 | ESP32-C6 running OpenThread RCP firmware (USB-Serial/JTAG, CDC-ACM), reached over WireGuard | In use with the OpenThread Border Router app since December 2026. Survives FRITZ!Box restarts with `restart_app` |
 | 7530 | 8.25 | Z-Wave stick with CP2102N (700 series), same LAN as Home Assistant | In use with the Z-Wave JS app since December 2026. An existing Z-Wave network moved over with all its devices |
 
 Other combinations will probably work, but nobody has checked them yet. Reports are welcome, whether it worked or not.
@@ -48,6 +48,9 @@ The app runs on 64-bit Home Assistant OS and Supervised installations (aarch64, 
   - The only way out is restarting its USB-Fernanschluss service. The bridge does that by itself, through the FRITZ!Box web API, at most once a minute.
   - Every other USB-Fernanschluss device on that box is disconnected for a few seconds when that happens.
 - **Takeover.** A device that another computer holds for more than 60 seconds is taken over the same way.
+- **A FRITZ!Box restart takes the devices away for a few minutes.** The bridge reconnects by itself.
+  - The apps that use the devices usually crash in the meantime, and Home Assistant's watchdog stops restarting them after 10 attempts.
+  - With the option `restart_app`, the bridge starts such an app again once its device is back.
 - **IPv4 only.** The FRITZ!Box ties a device to the IPv4 address that requested it. The bridge's two connections to the box, for control and for data, must therefore come from the same address. That works through NAT and VPNs.
 - **Unofficial.** The protocol is undocumented. A FRITZ!OS update can change it at any time.
 
@@ -56,6 +59,8 @@ The app runs on 64-bit Home Assistant OS and Supervised installations (aarch64, 
 - **The FRITZ!Box user needs the right *FRITZ!Box Einstellungen*.** Connecting a device requires it. That right allows changing every setting of the box.
   - Create a separate user just for this app, and turn off its internet access.
   - Home Assistant stores the password in plain text in its configuration and in backups.
+  - Turn on the FRITZ!Box two-factor authentication. Security-sensitive changes then need a second confirmation, such as a button press on the box or a code from an authenticator app. USB-Fernanschluss needs no confirmation, so the bridge keeps working, including its off/on recovery. Someone who learns the password can then do much less with it.
+- **The app has the Supervisor role *manager*.** It uses that role only to read the state of the app named in `restart_app` and to start it again. Home Assistant therefore shows a lower security rating for this app.
 - **USB-Fernanschluss traffic between the box and the bridge is not encrypted.** Anyone on the path can read and inject USB traffic. Across sites, run it through a VPN.
 - **The bridge's TCP ports have no authentication.** Listen on `127.0.0.1`, or on the internal app network `172.30.32.1`, never on `0.0.0.0`.
 
