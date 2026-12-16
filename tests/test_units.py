@@ -126,13 +126,86 @@ class AutoSettings(unittest.TestCase):
     def test_configured_framing_is_kept(self):
         self.assertEqual(self.bridge("--framing", "zwave").framing, "zwave")
 
-    def test_baud_defaults_by_driver(self):
+    def test_zigbee_protocols_are_detected(self):
+        streams = {
+            # The NCP's RSTACK, then a data frame and an ACK.
+            "ezsp": P.ash_frame(b"\xc1\x02\x02") + P.ash_frame(b"\x01\x42\x21\xa8\x7e\x11") + P.ash_frame(b"\x81"),
+            # SYS_RESET_IND, then the answer to SYS_PING, then a ZDO state change.
+            "znp": P.znp_frame(0x41, 0x80, bytes.fromhex("0002020107")) + P.znp_frame(0x61, 0x01, b"\x59\x06")
+                   + P.znp_frame(0x45, 0xC0, b"\x09"),
+            # Device state and version answers.
+            "deconz": P.deconz_frame(bytes.fromhex("0701000800a6c0db")) + P.deconz_frame(bytes.fromhex("0d0200090000"))
+                      + P.deconz_frame(bytes.fromhex("0703000800aa0000")),
+        }
+        for kind, stream in streams.items():
+            b = self.bridge()
+            b.check_stream(stream)
+            self.assertEqual(b.framing, kind)
+
+    def test_configured_framing_is_kept(self):
+        self.assertEqual(self.bridge("--framing", "zwave").framing, "zwave")
+
+    def test_baud_default(self):
         b = self.bridge()
-        b.layout = B.choose_layout(0x303A, F.ESP_CFG)
-        self.assertEqual(b.baud, B.BAUD_CDC)
-        b.layout = B.choose_layout(0x10C4, F.CP_CFG)
-        self.assertEqual(b.baud, B.BAUD_UART)
+        for vid, cfg in ((0x303A, F.ESP_CFG), (0x10C4, F.CP_CFG)):
+            b.layout = B.choose_layout(vid, cfg)
+            self.assertEqual(b.baud, 115200)
         self.assertEqual(self.bridge("--baud", "9600").baud, 9600)
+
+
+class Zigbee(unittest.TestCase):
+    """The Zigbee decoders against frames from the specifications, and against damage."""
+
+    def chunked(self, decoder, stream):
+        for step in (1, 2, 3, 7, len(stream)):
+            d, got = decoder(), []
+            for i in range(0, len(stream), step):
+                got += d.feed(stream[i:i + step])
+            yield step, [(k, ok) for k, ok, _ in got if k == "frame"]
+
+    def test_ash_frames_from_ug101(self):
+        self.assertEqual(P.ash_frame(b"\xc0"), bytes.fromhex("c038bc7e"))             # RST
+        self.assertEqual(P.ash_frame(b"\xc1\x02\x02"), bytes.fromhex("c102029b7b7e"))  # RSTACK
+        # As a host sends RST: Cancel first, which drops whatever came before.
+        self.assertEqual(P.AshDecoder().feed(bytes.fromhex("4242") + bytes.fromhex("1ac038bc7e")),
+                         [("frame", True, bytes.fromhex("c038bc"))])
+
+    def test_ash_escapes_flow_control_and_damage(self):
+        body = bytes([0x01, 0x7E, 0x7D, 0x11, 0x13, 0x18, 0x1A, 0x42])          # every reserved byte
+        good = P.ash_frame(body)
+        bad = bytearray(P.ash_frame(b"\x02\x10\x20"))
+        bad[1] ^= 0x04
+        sub = P.ash_frame(b"\x03\x30")[:1] + b"\x18" + P.ash_frame(b"\x03\x30")[1:]
+        stream = good[:3] + b"\x11" + good[3:] + bytes(bad) + sub + P.ash_frame(b"\x81") + b"\x7e"
+        for step, got in self.chunked(P.AshDecoder, stream):
+            self.assertEqual(got, [("frame", True), ("frame", False), ("frame", False), ("frame", True)], step)
+        self.assertEqual(P.AshDecoder().feed(good)[0][2][:-2], body)
+
+    def test_znp_frames(self):
+        self.assertEqual(P.znp_frame(0x21, 0x01), bytes.fromhex("fe00210120"))      # SYS_PING request
+        bad = bytearray(P.znp_frame(0x61, 0x01, b"\x59\x06"))
+        bad[-1] ^= 0xFF
+        stream = b"\x00junk" + P.znp_frame(0x61, 0x01, b"\x59\x06") + bytes(bad) + P.znp_frame(0x45, 0xC0, b"\x09")
+        for step, got in self.chunked(P.ZnpDecoder, stream):
+            self.assertEqual(got, [("frame", True), ("frame", False), ("frame", True)], step)
+
+    def test_deconz_frames(self):
+        # Checksum as zigpy-deconz computes it: the two's complement of the byte sum, little-endian.
+        self.assertEqual(P.deconz_frame(bytes.fromhex("0d01000500")), bytes.fromhex("c00d01000500edffc0"))
+        body = bytes.fromhex("0701000800c0db00")                                  # END and ESC inside
+        bad = bytearray(P.deconz_frame(bytes.fromhex("0d0200090000")))
+        bad[2] ^= 0x01
+        stream = P.deconz_frame(body) + bytes(bad) + b"\xc0\xdb\x42\xc0" + P.deconz_frame(bytes.fromhex("0d01000500"))
+        for step, got in self.chunked(P.DeconzDecoder, stream):
+            self.assertEqual(got, [("frame", True), ("frame", False), ("frame", False), ("frame", True)], step)
+        self.assertEqual(P.DeconzDecoder().feed(P.deconz_frame(body))[0][2][:-2], body)
+
+    def test_other_formats_are_not_taken_for_zigbee(self):
+        spinel = b"".join(P.hdlc_encode(P.spinel_get(i + 1, P.SPINEL_PROP_NCP_VERSION)) for i in range(8))
+        zwave = b"".join(b"\x06" + P.zwave_frame(0x15, b"Z-Wave 7.17\x00\x07", P.ZW_RESPONSE) for _ in range(8))
+        for name, stream in (("spinel", spinel), ("zwave", zwave)):
+            for cls in (P.AshDecoder, P.ZnpDecoder, P.DeconzDecoder):
+                self.assertFalse([1 for k, ok, _ in cls().feed(stream) if k == "frame" and ok], f"{name} {cls.__name__}")
 
 
 class Keeper(unittest.TestCase):
@@ -296,7 +369,7 @@ class WebDefaults(unittest.TestCase):
                       "app": "core_openthread_border_router"})
         self.assertEqual(t, {"name": "thread", "box": "192.168.178.1", "vidpid": "303a:1001",
                              "listen": "127.0.0.1:6638", "serial": "S1",
-                             "restart_app": "core_openthread_border_router"})
+                             "restart_app": "core_openthread_border_router", "baud": 460800})
         z = ui.build({"box": "192.168.178.1", "vidpid": "10c4:ea60", "app": "core_zwave_js"})
         self.assertEqual((z["name"], z["listen"], z["baud"]), ("zwave", "172.30.32.1:6638", 115200))
         self.assertIn("tcp://172.30.32.1:6638", webui.hint_for(z))
@@ -310,7 +383,40 @@ class WebDefaults(unittest.TestCase):
         d = self.ui().build({"box": "fritz.box", "vidpid": "1a86:7523", "product": "QinHeng USB Serial"})
         self.assertEqual((d["name"], d["listen"]), ("qinheng-usb-serial", "172.30.32.1:6638"))
         self.assertNotIn("restart_app", d)
-        self.assertNotIn("baud", d)  # left to the bridge: by chip
+        self.assertNotIn("baud", d)  # the bridge's default
+        self.assertEqual(webui.hint_for(d, "address"), "socket://172.30.32.1:6638")
+        self.assertIn("ZHA", webui.hint_for(d))
+
+    def test_zigbee(self):
+        ui = self.ui()
+        for app in ("45df7312_zigbee2mqtt", "45df7312_zigbee2mqtt_edge"):
+            d = ui.build({"box": "fritz.box", "vidpid": "10c4:ea60", "app": app})
+            self.assertEqual(d, {"name": "zigbee", "box": "fritz.box", "vidpid": "10c4:ea60",
+                                 "listen": "172.30.32.1:6638", "restart_app": app})
+            self.assertEqual(webui.hint_for(d, "address"), "tcp://172.30.32.1:6638")
+            self.assertIn("adapter", webui.hint_for(d))
+        # ZHA has no app: the generic setup, named after the radio.
+        d = ui.build({"box": "fritz.box", "vidpid": "1cf1:0030", "product": "ConBee II"})
+        self.assertEqual((d["name"], d["listen"]), ("zigbee", "172.30.32.1:6638"))
+
+    def test_app_guess(self):
+        z2m, zwave, otbr = "45df7312_zigbee2mqtt", "core_zwave_js", "core_openthread_border_router"
+        every = {z2m, zwave, otbr}
+        dev = lambda vidpid, manufacturer, name: {"vidpid": vidpid, "manufacturer": manufacturer, "name": name}
+        cases = [
+            (dev("10c4:ea60", "Nabu Casa", "SkyConnect v1.0"), every, z2m),
+            (dev("10c4:ea60", "Nabu Casa", "Home Assistant Connect ZBT-1"), {zwave}, ""),     # ZHA
+            (dev("10c4:ea60", "ITead", "Sonoff Zigbee 3.0 USB Dongle Plus"), {z2m + "_edge"}, z2m + "_edge"),
+            (dev("1cf1:0030", "dresden elektronik ingenieurtechnik GmbH", "ConBee II"), every, z2m),
+            (dev("1a86:55d4", "SMLIGHT", "SLZB-07"), set(), ""),
+            (dev("10c4:ea60", "Silicon Labs", "CP2102N USB to UART Bridge Controller"), every, zwave),
+            (dev("10c4:ea60", "Silicon Labs", "CP2102N USB to UART Bridge Controller"), {otbr}, None),
+            (dev("0658:0200", None, "Zooz ZST10 700 Z-Wave Stick"), every, zwave),
+            (dev("303a:1001", "Espressif", "USB JTAG/serial debug unit"), every, otbr),
+            (dev("1a86:7523", None, "USB Serial"), every, None),
+        ]
+        for d, installed, want in cases:
+            self.assertEqual(webui.guess_app(d, installed), want, d)
 
     def test_refused(self):
         ui = self.ui()

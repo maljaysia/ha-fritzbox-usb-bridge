@@ -51,9 +51,15 @@ TAG_CTRL = 0xD000
 IN_ERR_WINDOW, IN_ERR_MAX = 10.0, 20   # bulk IN errors tolerated (e.g. across a chip reset) before failing
 TAG_IN_BASE, TAG_IN_SPAN = 0x4000, 0x4000
 TAG_OUT_BASE, TAG_OUT_SPAN = 0x0001, 0x3FFF
-BAUD_CDC, BAUD_UART = 460800, 115200       # defaults: CDC (e.g. a Thread RCP) and UART bridges (e.g. Z-Wave)
+# Line speed default: what Z-Wave and Zigbee firmware use. Devices with native USB (ESP32 USB-Serial/JTAG,
+# nRF52840 dongle, ConBee II) ignore it; a Thread RCP behind a UART bridge usually wants 460800.
+BAUD_DEFAULT = 115200
 DETECT_FRAMES, DETECT_BYTES = 3, 65536     # framing auto: valid frames needed, bytes before giving up
-FRAMINGS = {"hdlc": "Spinel/HDLC (Thread radio)", "zwave": "Z-Wave Serial API"}
+FRAMINGS = {"hdlc": "Spinel/HDLC (Thread radio)", "zwave": "Z-Wave Serial API",
+            "ezsp": "EZSP/ASH (Zigbee, Silicon Labs)", "znp": "Z-Stack ZNP (Zigbee, Texas Instruments)",
+            "deconz": "deCONZ (Zigbee, ConBee)"}
+DECODERS = {"hdlc": P.HdlcDecoder, "zwave": P.ZwaveDecoder, "ezsp": P.AshDecoder, "znp": P.ZnpDecoder,
+            "deconz": P.DeconzDecoder}
 
 
 async def blocking(fn, *args, **kw):
@@ -387,11 +393,11 @@ class Bridge:
         self.in_posted += 1
 
     def new_decoder(self):
-        if self.framing is None:        # auto, not detected yet: try both until one sees valid frames
-            self.detect = {k: (P.HdlcDecoder() if k == "hdlc" else P.ZwaveDecoder()) for k in FRAMINGS}
+        if self.framing is None:        # auto, not detected yet: try them all until one sees valid frames
+            self.detect = {k: cls() for k, cls in DECODERS.items()}
             self.detect_ok, self.detect_bad, self.detect_bytes = Counter(), Counter(), 0
             return None
-        return {"hdlc": P.HdlcDecoder, "zwave": P.ZwaveDecoder}.get(self.framing, lambda: None)()
+        return DECODERS.get(self.framing, lambda: None)()
 
     @staticmethod
     def frames(kind, dec, data):
@@ -403,9 +409,9 @@ class Bridge:
         return dec.feed(data)
 
     def detect_framing(self, data):
-        """framing auto: the first format with DETECT_FRAMES valid frames wins, if it is clearly ahead of the
-        other format and has more valid than invalid frames. A Z-Wave checksum is one byte, so random data
-        passes it now and then; but then far more frames fail it."""
+        """framing auto: the first format with DETECT_FRAMES valid frames wins, if it is clearly ahead of every
+        other format and has more valid than invalid frames. Z-Wave and Z-Stack checksums are one byte, so
+        random data passes them now and then; but then far more frames fail them."""
         self.detect_bytes += len(data)
         for kind, dec in self.detect.items():
             for k, ok, _ in self.frames(kind, dec, data):
@@ -705,10 +711,8 @@ class Bridge:
 
     @property
     def baud(self):
-        """--baud, or the default for the driver: CDC devices (Thread RCPs) 460800, UART bridges 115200."""
-        if self.a.baud:
-            return self.a.baud
-        return BAUD_CDC if self.layout is not None and self.layout.driver == CDC_ACM else BAUD_UART
+        """--baud, or BAUD_DEFAULT."""
+        return self.a.baud or BAUD_DEFAULT
 
     def status(self):
         """Snapshot for the web UI (no secrets)."""
@@ -875,6 +879,8 @@ class Bridge:
                 framing = f" {self.framing} ok={st['frames_ok']} bad={st['frames_bad']}"
                 if self.framing == "zwave":
                     framing += f" nak={st['nak']} can={st['can']} junk={st['junk']}"
+                elif self.framing == "znp":
+                    framing += f" junk={st['junk']}"
             if self.keeper is not None:
                 framing += f" app_starts={st['app_starts']}"
             self.log.info("stats: ready=%s client=%s rx=%d tx=%d dropped_tx=%d sessions=%d restarts=%d "
@@ -975,15 +981,15 @@ def build_parser():
     ap.add_argument("--driver", choices=DRIVERS, default="auto",
                     help="auto: cdc-acm if the device has a CDC data interface, cp210x for Silicon Labs, else raw")
     ap.add_argument("--baud", type=int, default=0,
-                    help=f"line speed; default {BAUD_CDC} for cdc-acm (ignored by native USB devices such as the "
-                         f"ESP32 USB-Serial/JTAG), {BAUD_UART} for UART bridges such as the CP210x")
+                    help=f"line speed; default {BAUD_DEFAULT} (Z-Wave, Zigbee); native USB devices such as the "
+                         "ESP32 USB-Serial/JTAG ignore it")
     ap.add_argument("--lines", choices=("auto", "on", "off"), default="auto",
                     help="DTR/RTS at session start; auto: on for cp210x, untouched for cdc-acm")
     ap.add_argument("--dtr", dest="lines", action="store_const", const="on",
                     help="same as --lines on (asserting them reboots an ESP32-C6)")
-    ap.add_argument("--framing", choices=("auto", "hdlc", "zwave", "none"), default="auto",
-                    help="passive check of the device's output: hdlc (Spinel), zwave (Serial API), none, or auto "
-                         "(detected from the first frames)")
+    ap.add_argument("--framing", choices=("auto", *FRAMINGS, "none"), default="auto",
+                    help="passive check of the device's output: hdlc (Spinel), zwave (Serial API), ezsp, znp or "
+                         "deconz (Zigbee), none, or auto (detected from the first frames)")
     ap.add_argument("--depth", type=int, default=64,
                     help="bulk IN requests kept queued on the box; every short packet from the device completes "
                          "one, and an ESP32 USB-Serial-JTAG drops bytes when the queue runs dry for ~50 ms")

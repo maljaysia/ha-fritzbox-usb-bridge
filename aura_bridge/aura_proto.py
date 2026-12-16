@@ -1,4 +1,5 @@
-"""AURA (FRITZ!Box USB-Fernanschluss) data-channel framing and Spinel/HDLC helpers.
+"""AURA (FRITZ!Box USB-Fernanschluss) data-channel framing, and the serial framings the bridge checks
+passively: Spinel/HDLC (Thread), Z-Wave Serial API, and the Zigbee protocols EZSP/ASH, Z-Stack and deCONZ.
 
 Wire format (little-endian), see docs/PROTOCOL.md:
   header: u16 len (incl. header) | u16 type | u16 tag | u16 status
@@ -6,6 +7,7 @@ Wire format (little-endian), see docs/PROTOCOL.md:
   pipe byte = (bmAttributes & 3) << 4 | bEndpointAddress   (bulk OUT 0x01 -> 0x21, bulk IN 0x81 -> 0xA1)
   replies use type | 0x8000 and echo the tag.
 """
+import binascii
 import socket
 import struct
 
@@ -254,4 +256,157 @@ class ZwaveDecoder:
         if len(b) > self.MAX_BUF:               # a "frame" that never completes: drop it
             out.append(("junk", False, bytes(b)))
             b.clear()
+        return out
+
+
+# ---- Zigbee sticks. Their feed() returns ("frame", ok, raw) tuples, plus ("junk", False, raw) for bytes
+# outside any frame. Written from the protocol specifications; no stick has been checked with them yet. ----
+
+# EZSP over ASH (Silicon Labs UG101): frames end with a flag byte, six reserved bytes are escaped, and a
+# CRC-CCITT (initial value 0xFFFF, big-endian) covers control byte and data. Cancel drops the frame in
+# progress, Substitute marks it broken, XON/XOFF are flow control and not part of any frame.
+ASH_FLAG, ASH_ESC, ASH_XON, ASH_XOFF, ASH_SUB, ASH_CANCEL = 0x7E, 0x7D, 0x11, 0x13, 0x18, 0x1A
+ASH_RESERVED = {ASH_FLAG, ASH_ESC, ASH_XON, ASH_XOFF, ASH_SUB, ASH_CANCEL}
+
+
+def ash_frame(body):
+    raw = body + struct.pack(">H", binascii.crc_hqx(body, 0xFFFF))
+    out = bytearray()
+    for b in raw:
+        out += bytes([ASH_ESC, b ^ 0x20]) if b in ASH_RESERVED else bytes([b])
+    out.append(ASH_FLAG)
+    return bytes(out)
+
+
+class AshDecoder:
+    MAX_BUF = 512                               # an ASH frame has at most 128 data bytes
+
+    def __init__(self):
+        self.buf = bytearray()
+        self.esc = self.broken = False
+
+    def feed(self, data):
+        out = []
+        for b in data:
+            if b == ASH_FLAG:
+                if self.broken or 0 < len(self.buf) < 3:
+                    out.append(("frame", False, bytes(self.buf)))
+                elif self.buf:
+                    body, crc = bytes(self.buf[:-2]), struct.unpack(">H", self.buf[-2:])[0]
+                    out.append(("frame", binascii.crc_hqx(body, 0xFFFF) == crc, bytes(self.buf)))
+                self.buf.clear()
+                self.esc = self.broken = False
+            elif b == ASH_CANCEL:
+                self.buf.clear()
+                self.esc = self.broken = False
+            elif b in (ASH_XON, ASH_XOFF):
+                continue
+            elif b == ASH_SUB:
+                self.broken = True
+            elif b == ASH_ESC:
+                self.esc = True
+            else:
+                self.buf.append(b ^ 0x20 if self.esc else b)
+                self.esc = False
+                if len(self.buf) > self.MAX_BUF:
+                    self.buf.clear()
+                    self.broken = True
+        return out
+
+
+# Z-Stack MT (Texas Instruments ZNP): SOF 0xFE, length (at most 250), two command bytes, payload, and the
+# XOR of length, command bytes and payload.
+ZNP_SOF, ZNP_MAX_LEN = 0xFE, 250
+
+
+def znp_fcs(body):
+    x = 0
+    for b in body:
+        x ^= b
+    return x
+
+
+def znp_frame(cmd0, cmd1, payload=b""):
+    body = bytes([len(payload), cmd0, cmd1]) + payload
+    return bytes([ZNP_SOF]) + body + bytes([znp_fcs(body)])
+
+
+class ZnpDecoder:
+    def __init__(self):
+        self.buf = bytearray()
+
+    def feed(self, data):
+        b = self.buf
+        b += data
+        out, i = [], 0
+        while i < len(b):
+            if b[i] != ZNP_SOF:
+                j = b.find(ZNP_SOF, i)
+                j = len(b) if j < 0 else j
+                out.append(("junk", False, bytes(b[i:j])))
+                i = j
+                continue
+            if i + 1 >= len(b):
+                break                           # need the length
+            n = b[i + 1]
+            if n > ZNP_MAX_LEN:
+                out.append(("frame", False, bytes(b[i:i + 2])))
+                i += 1
+                continue
+            end = i + n + 5                     # SOF, length, 2 command bytes, payload, FCS
+            if end > len(b):
+                break                           # frame incomplete
+            frame = bytes(b[i:end])
+            ok = znp_fcs(frame[1:-1]) == frame[-1]
+            out.append(("frame", ok, frame))
+            i = end if ok else i + 1            # after a bad frame, look for the next SOF inside it
+        del b[:i]
+        return out
+
+
+# deCONZ serial protocol (dresden elektronik ConBee): SLIP framing (END 0xC0, ESC 0xDB) around a frame and
+# a 16-bit checksum, little-endian: the two's complement of the sum of the frame's bytes.
+SLIP_END, SLIP_ESC, SLIP_ESC_END, SLIP_ESC_ESC = 0xC0, 0xDB, 0xDC, 0xDD
+
+
+def deconz_frame(body):
+    raw = body + struct.pack("<H", -sum(body) & 0xFFFF)
+    out = bytearray([SLIP_END])
+    for b in raw:
+        out += {SLIP_END: bytes([SLIP_ESC, SLIP_ESC_END]), SLIP_ESC: bytes([SLIP_ESC, SLIP_ESC_ESC])}.get(b, bytes([b]))
+    out.append(SLIP_END)
+    return bytes(out)
+
+
+class DeconzDecoder:
+    MAX_BUF = 1024
+
+    def __init__(self):
+        self.buf = bytearray()
+        self.esc = self.broken = False
+
+    def feed(self, data):
+        out = []
+        for b in data:
+            if b == SLIP_END:
+                if self.broken or 0 < len(self.buf) < 4:
+                    out.append(("frame", False, bytes(self.buf)))
+                elif self.buf:
+                    body, chk = bytes(self.buf[:-2]), struct.unpack("<H", self.buf[-2:])[0]
+                    out.append(("frame", -sum(body) & 0xFFFF == chk, bytes(self.buf)))
+                self.buf.clear()
+                self.esc = self.broken = False
+            elif self.esc:
+                self.esc = False
+                if b in (SLIP_ESC_END, SLIP_ESC_ESC):
+                    self.buf.append(SLIP_END if b == SLIP_ESC_END else SLIP_ESC)
+                else:
+                    self.broken = True
+            elif b == SLIP_ESC:
+                self.esc = True
+            else:
+                self.buf.append(b)
+                if len(self.buf) > self.MAX_BUF:
+                    self.buf.clear()
+                    self.broken = True
         return out

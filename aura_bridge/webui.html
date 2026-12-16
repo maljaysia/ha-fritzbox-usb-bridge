@@ -273,8 +273,8 @@ function connection(d) {
   if (!d.ready) return h("span", { class: "muted" }, "not connected");
   const parts = [`connected for ${duration(d.up_for || 0)}`];
   if (d.rtt_ms != null) parts.push(`${d.rtt_ms} ms round trip to the FRITZ!Box`);
-  if (d.framing === "hdlc" || d.framing === "zwave") {
-    const kind = d.framing === "hdlc" ? "Spinel" : "Z-Wave";
+  const kind = { hdlc: "Spinel", zwave: "Z-Wave", ezsp: "EZSP", znp: "Z-Stack", deconz: "deCONZ" }[d.framing];
+  if (kind) {
     parts.push(`${d.frames_ok} ${kind} frames, ${d.frames_bad} broken`);
   } else if (d.framing === null) {
     parts.push("frame format not recognized yet");
@@ -290,7 +290,7 @@ function deviceCard(d) {
   const app = d.restart_app
     ? [h("a", { href: `/config/app/${encodeURIComponent(d.restart_app)}/info`, target: "_top" }, d.app_name || d.restart_app),
        h("span", { class: "muted" }, " · started again if it crashes while the device is away")]
-    : [h("span", { class: "muted" }, "Home Assistant itself, or a program outside it")];
+    : [h("span", { class: "muted" }, "Home Assistant itself (ZHA), or a program outside it")];
   const copyBtn = h("button", { class: "small", title: "Copy the address" }, "Copy");
   copyBtn.addEventListener("click", () => copy(d.address, copyBtn));
   const usb = [`USB ${d.vidpid}`, d.serial ? `serial ${d.serial}` : null, `on FRITZ!Box ${d.box}`];
@@ -427,11 +427,9 @@ function pickDevice(d) {
   sel.replaceChildren(
     ...(known.length ? [h("optgroup", { label: "Set up automatically" }, known.map(opt))] : []),
     ...(rest.length ? [h("optgroup", { label: "Other apps" }, rest.map(opt))] : []),
-    h("option", { value: "" }, "Home Assistant itself, or a program outside Home Assistant"));
-  // Preselect by device type: an ESP32 radio is most likely Thread, a Silicon Labs bridge Z-Wave.
-  const guess = d.vidpid.startsWith("303a:") ? "core_openthread_border_router"
-              : d.vidpid.startsWith("10c4:") ? "core_zwave_js" : null;
-  if (guess && apps.some((a) => a.slug === guess)) sel.value = guess;
+    h("option", { value: "" }, "Home Assistant itself (ZHA), or a program outside Home Assistant"));
+  // Preselect what the server guessed from the product name and USB vendor; with no guess, the generic setup.
+  sel.value = d.guess != null && [...sel.options].some((o) => o.value === d.guess) ? d.guess : "";
   $("login").hidden = state.scan.has_login;
   for (const id of ["f-name", "f-listen", "f-baud", "f-driver", "f-lines", "f-depth"]) $(id).value = "";
   $("step-app").hidden = false;

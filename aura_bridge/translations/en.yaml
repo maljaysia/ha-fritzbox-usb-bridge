@@ -60,9 +60,10 @@ configuration:
       baud:
         name: Line speed (baud)
         description: >-
-          Leave empty for the default: 115200 for UART bridges such as the
-          CP210x, which suits Z-Wave sticks; 460800 otherwise. Native USB
-          devices like the ESP32 ignore it.
+          Leave empty for 115200, which suits Z-Wave and most Zigbee sticks
+          behind a UART bridge such as the CP210x. A Thread radio behind a
+          UART bridge usually needs 460800. Native USB devices like the
+          ESP32 and the ConBee II ignore it.
       lines:
         name: DTR/RTS lines
         description: >-
@@ -72,8 +73,9 @@ configuration:
         name: Frame check
         description: >-
           Leave empty or auto: the format is recognized from the first
-          frames. Only counts valid and broken frames for the log; the data
-          passes unchanged.
+          frames (Thread, Z-Wave, and Zigbee as EZSP, Z-Stack or deCONZ).
+          Only counts valid and broken frames for the log; the data passes
+          unchanged.
       depth:
         name: Queued USB reads
         description: >-

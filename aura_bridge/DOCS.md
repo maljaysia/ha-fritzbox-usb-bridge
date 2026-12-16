@@ -6,13 +6,14 @@ Typical uses:
 
 - **Thread radio** (OpenThread RCP, for example an ESP32-C6) for the OpenThread Border Router app.
 - **Z-Wave stick** for the Z-Wave JS app.
+- **Zigbee stick** for ZHA or the Zigbee2MQTT app. Not tested yet; see "Zigbee sticks" below.
 
 The FRITZ!Box can be in the same network as Home Assistant or at another site, reached over a VPN.
 
 ## Before you start
 
 - **The device must use a supported USB serial chip.**
-  - CDC-ACM: ESP32 USB-Serial/JTAG, nRF52840 dongles, many others.
+  - CDC-ACM: ESP32 USB-Serial/JTAG, nRF52840 dongles, ConBee II, many others.
   - Silicon Labs CP210x: many Z-Wave and Zigbee sticks.
   - FTDI, CH34x and PL2303 chips are not supported.
 - **The FRITZ!Box offers each device to one computer at a time.** While this app uses a device, nothing else can. That includes the AVM Windows client.
@@ -39,8 +40,8 @@ The FRITZ!Box offers a device only while it is plugged in. You can configure the
 2. Choose *Add a device*. Pick the FRITZ!Box, or enter its address the first time. Then choose *Show its devices*.
    - The list shows what the FRITZ!Box offers right now: manufacturer, product, USB ID and serial number.
    - A device that another computer uses, or that is already added, is marked as such.
-3. Pick the device, then the app that will use it.
-   - For the **OpenThread Border Router** and **Z-Wave JS** apps, the bridge fills in everything: the address it serves the device on, the line speed, and restarting the app after a FRITZ!Box restart.
+3. Pick the device, then the app that will use it. The bridge suggests one from the product name and USB ID.
+   - For the **OpenThread Border Router**, **Z-Wave JS** and **Zigbee2MQTT** apps, the bridge fills in everything: the address it serves the device on, the line speed, and restarting the app after a FRITZ!Box restart.
    - For any other app, or for Home Assistant itself (ZHA), it picks a free address on the internal app network.
    - *Advanced settings* shows the values it chose. You can change them there.
 4. The first time you add a device on a FRITZ!Box, enter the login of the FRITZ!Box user from the setup above. The bridge checks the login before it saves anything.
@@ -72,9 +73,9 @@ You don't need this section if you add devices in the web UI.
 | `serial` | no | USB serial number. Set it to bind to exactly one device when several identical ones are plugged in. |
 | `username`, `password` | yes | The FRITZ!Box user from step 2 of the FRITZ!Box setup. |
 | `driver` | no | `auto` (default): `cdc-acm` if the device has a CDC data interface, `cp210x` for Silicon Labs chips, else `raw`. `raw` does no line setup. |
-| `baud` | no | Line speed. The default depends on the driver: 115200 for UART bridges such as the CP210x, which suits Z-Wave sticks; 460800 for `cdc-acm`. Devices with native USB, like the ESP32 USB-Serial/JTAG, ignore it. |
+| `baud` | no | Line speed. Default 115200, which suits Z-Wave and most Zigbee sticks behind a UART bridge such as the CP210x. A Thread radio behind a UART bridge usually needs 460800. Devices with native USB, like the ESP32 USB-Serial/JTAG and the ConBee II, ignore it. |
 | `lines` | no | DTR/RTS at session start. `auto` (default) sets them for `cp210x`, as Linux does when a program opens the port. It leaves them alone for `cdc-acm`, because an ESP32 resets when they change. `on` and `off` force a state. |
-| `framing` | no | A passive check of the device's output, counted in the log. `auto` (default) recognizes the format from the first frames and logs `framing detected: …`. If no known format shows up in the first 64 KB, the check stays off. `hdlc` (Thread/Spinel), `zwave` (Z-Wave Serial API) and `none` set it explicitly. |
+| `framing` | no | A passive check of the device's output, counted in the log. `auto` (default) recognizes the format from the first frames and logs `framing detected: …`. If no known format shows up in the first 64 KB, the check stays off. `hdlc` (Thread/Spinel), `zwave` (Z-Wave Serial API), `ezsp` (Zigbee, Silicon Labs EZSP/ASH), `znp` (Zigbee, Texas Instruments Z-Stack), `deconz` (Zigbee, ConBee/RaspBee) and `none` set it explicitly. |
 | `depth` | no | USB read requests kept queued on the FRITZ!Box. Default 64. 16 is plenty for Z-Wave. |
 
 `verbose` turns on debug logging.
@@ -126,6 +127,32 @@ In the Z-Wave JS app, leave `device` empty and set `socket` to `tcp://172.30.32.
 
 Some sticks have their radio chip directly on USB, with no separate USB serial chip. On those sticks, a controller soft reset makes the stick reconnect to USB, and the stream is interrupted. If you see that, set the Z-Wave JS app's `soft_reset` to `Disabled`. Sticks with a CP210x are not affected.
 
+### Zigbee sticks
+
+**Not tested yet.** The bridge has not run with a Zigbee stick so far. It recognizes the three common Zigbee stick protocols, and the setup below follows the documentation of ZHA and Zigbee2MQTT. If you try it, please report how it went.
+
+Which sticks can work:
+
+- **CP210x** (USB ID `10c4:ea60`): for example Home Assistant SkyConnect and Connect ZBT-1, Sonoff ZBDongle-P, and many others.
+- **CDC-ACM**: ConBee II (`1cf1:…`), and some sticks with a WCH CH9102 chip, such as the Sonoff ZBDongle-E. Whether a CH9102 stick works depends on how it reports itself over USB. If the log line `device layout:` starts with `raw` and the stick stays silent, it is not supported.
+- **Not supported**: sticks with an FTDI, CH34x or PL2303 chip, such as the ConBee III.
+
+```yaml
+devices:
+  - name: zigbee
+    box: 192.168.178.1
+    vidpid: 10c4:ea60
+    listen: 172.30.32.1:6640
+    username: ha-usb
+    password: "your password"
+verbose: false
+```
+
+- **ZHA**: add the *Zigbee Home Automation* integration and choose to enter the serial port manually. Pick your stick's radio type: *EZSP* for Silicon Labs, *ZNP* for Texas Instruments, *deCONZ* for ConBee. As the serial device path, enter `socket://172.30.32.1:6640`.
+- **Zigbee2MQTT**: in the app's configuration under `serial`, set `port` to `tcp://172.30.32.1:6640` and `adapter` to `ember` (Silicon Labs), `zstack` (Texas Instruments) or `deconz` (ConBee). Add `restart_app` with the Zigbee2MQTT app's slug, which the web UI fills in for you.
+
+The log shows `framing detected: EZSP/ASH …`, `Z-Stack ZNP …` or `deCONZ …` once ZHA or Zigbee2MQTT talks to the stick. If the stick never answers, try `lines: on`, then `baud: 460800` or `baud: 230400`: some firmwares use a faster line speed.
+
 ### Several devices
 
 Add more entries to `devices`. They can be on the same FRITZ!Box or on different ones. Each device has its own connection and recovery.
@@ -139,8 +166,8 @@ stats: ready=True client=True rx=992184 tx=618545 dropped_tx=0 sessions=1 restar
 ```
 
 - `ready`: the device is connected. `client`: an app is using the stream.
-- `hdlc ok/bad` or `zwave ok/bad`: frames from the device with a valid or invalid checksum. A few bad frames after a restart can be normal. A steadily rising count is not. `framing ?` means the format is not recognized yet, usually because no app has talked to the device so far.
-- `zwave nak/can/junk`: the stick rejected frames, or sent bytes outside any frame. Rising `junk` usually means a wrong `baud`.
+- `hdlc ok/bad`, `zwave ok/bad` and so on, one for each format: frames from the device with a valid or invalid checksum. A few bad frames after a restart can be normal. A steadily rising count is not. `framing ?` means the format is not recognized yet, usually because no app has talked to the device so far.
+- `zwave nak/can/junk`, `znp junk`: the stick rejected frames, or sent bytes outside any frame. Rising `junk` usually means a wrong `baud`.
 - `in_low`: the fewest queued read requests seen in the last minute, out of `depth`. Values near 0 mean the box can't keep up.
 - `health rtt`: round-trip time of a USB request to the FRITZ!Box.
 - `app_starts`: how often the bridge started the `restart_app` app again. Shown only when `restart_app` is set.

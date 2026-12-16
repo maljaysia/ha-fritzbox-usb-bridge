@@ -156,7 +156,8 @@ class BridgeEndToEnd(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn(b"fake-rcp", body_)
         ctrl = [(e["bm"], e["req"], e["idx"], e["out"]) for e in s.of("control") if e["bm"] == "0x21"]
-        self.assertEqual(ctrl, [("0x21", "0x20", 0, "00080700000008")])  # SET_LINE_CODING only: lines untouched
+        # SET_LINE_CODING (115200 8N1) only: lines untouched
+        self.assertEqual(ctrl, [("0x21", "0x20", 0, "00c20100000008")])
         self.assertEqual([e["pipe"] for e in s.of("ep_reset")], ["0x21", "0xa1"])
         self.assertEqual(len(s.of("soap", action="DisconnectDevice")), 1)
 
@@ -260,6 +261,7 @@ class WebUIEndToEnd(unittest.TestCase):
                 self.assertEqual(st, 200, scan)
                 dev = scan["devices"][0]
                 self.assertEqual((dev["vidpid"], dev["manufacturer"], dev["configured"]), ("303a:1001", "Espressif", None))
+                self.assertEqual(dev["guess"], app)   # outside Home Assistant, every preset counts as installed
                 self.assertFalse(scan["has_login"])
 
                 pick = {"box": "127.0.0.1", "vidpid": dev["vidpid"], "serial": dev["serial"],

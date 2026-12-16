@@ -39,18 +39,32 @@ FIELDS = ("name", "box", "vidpid", "listen", "restart_app", "serial", "username"
 REASONS = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
            413: "Payload Too Large", 415: "Unsupported Media Type", 500: "Internal Server Error"}
 
-# Apps the bridge knows how to set up. Only tested combinations; any other app gets the generic setup.
+# Apps the bridge knows how to set up; any other app, ZHA and programs outside Home Assistant get GENERIC.
+# OpenThread Border Router and Z-Wave JS are tested; Zigbee2MQTT follows its documentation.
+Z2M = {"label": "Zigbee2MQTT", "name": "zigbee", "host": "172.30.32.1", "address": "tcp://{listen}",
+       "hint": "In the Zigbee2MQTT app's configuration, under serial, set port to tcp://{listen} and adapter to "
+               "your stick's type: ember (Silicon Labs), zstack (Texas Instruments) or deconz (ConBee)."}
 PRESETS = {
     "core_openthread_border_router": {
-        "label": "OpenThread Border Router", "name": "thread", "host": "127.0.0.1", "address": "{listen}",
+        "label": "OpenThread Border Router", "name": "thread", "host": "127.0.0.1", "baud": 460800,
+        "address": "{listen}",
         "hint": "In the OpenThread Border Router app, set network_device to {listen}. If the app also asks "
                 "for a device, pick any: network_device takes precedence."},
     "core_zwave_js": {
         "label": "Z-Wave JS", "name": "zwave", "host": "172.30.32.1", "baud": 115200, "address": "tcp://{listen}",
         "hint": "In the Z-Wave JS app, leave device empty and set socket to tcp://{listen}."},
+    "45df7312_zigbee2mqtt": Z2M,
+    "45df7312_zigbee2mqtt_edge": Z2M | {"label": "Zigbee2MQTT Edge"},
 }
-GENERIC = {"host": "172.30.32.1", "address": "tcp://{listen}",
-           "hint": "Set the program's serial port to tcp://{listen} (some programs write it as socket://{listen})."}
+GENERIC = {"host": "172.30.32.1", "address": "socket://{listen}",
+           "hint": "For ZHA: add the Zigbee Home Automation integration, choose to enter the serial port "
+                   "manually, pick your stick's radio type, and enter socket://{listen} as the serial device path. "
+                   "Other programs take socket://{listen} or tcp://{listen}, depending on the program."}
+
+# Telling devices apart by the names the box reports, for the app the wizard suggests.
+ZIGBEE = re.compile(r"zigbee|skyconnect|\bzbt-|conbee|slzb|zbdongle|smlight", re.I)
+ZWAVE = re.compile(r"z-?wave|z-stick|\bzst\d|zooz", re.I)
+VID_DRESDEN = "1cf1:"                            # dresden elektronik (ConBee)
 
 
 def why(e):
@@ -116,6 +130,25 @@ def port_free(host, port):
 def slugify(text, fallback="device"):
     s = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")[:24].strip("-")
     return s or fallback
+
+
+def is_zigbee(text, vidpid=""):
+    return bool(ZIGBEE.search(text or "")) or vidpid.startswith(VID_DRESDEN)
+
+
+def guess_app(d, installed):
+    """The app a device from the box's list is most likely for: an installed app's slug, "" for ZHA (no
+    app), or None for no guess. Products named after Zigbee or Z-Wave first, then the USB vendor."""
+    text = f"{d.get('manufacturer') or ''} {d.get('name') or ''}"
+    if is_zigbee(text, d["vidpid"]):
+        order = ("45df7312_zigbee2mqtt", "45df7312_zigbee2mqtt_edge", "")
+    elif ZWAVE.search(text) or d["vidpid"].startswith("10c4:"):   # a plain CP210x: Z-Wave is likelier
+        order = ("core_zwave_js",)
+    elif d["vidpid"].startswith("303a:"):                          # Espressif: a Thread radio
+        order = ("core_openthread_border_router",)
+    else:
+        return None
+    return next((s for s in order if s == "" or s in installed), None)
 
 
 def hint_for(d, key="hint"):
@@ -262,11 +295,12 @@ class WebUI:
             ours = ""
         configured = {(d.get("box"), d.get("vidpid"), d.get("serial") or ""): d["name"] for d in self.mgr.devices}
         loose = {(d.get("box"), d.get("vidpid")): d["name"] for d in self.mgr.devices if not d.get("serial")}
+        installed = {a["slug"] for a in await self.installed_apps()}
         out = []
         for d in offered:
             name = configured.get((box, d["vidpid"], d["serial"])) or loose.get((box, d["vidpid"]))
             out.append({k: d[k] for k in ("vidpid", "serial", "name", "manufacturer", "status", "client_ip")}
-                       | {"configured": name, "ours": d["client_ip"] == ours})
+                       | {"configured": name, "ours": d["client_ip"] == ours, "guess": guess_app(d, installed)})
         return {"box": box, "devices": out, "has_login": self.mgr.login_for(box) is not None}
 
     def build(self, body):
@@ -282,7 +316,8 @@ class WebUI:
         taken = {d.get("name") for d in self.mgr.devices}
         name = (body.get("name") or "").strip()
         if not name:
-            base = preset.get("name") or slugify(body.get("product"))
+            base = preset.get("name") or ("zigbee" if is_zigbee(body.get("product"), vidpid)
+                                          else slugify(body.get("product")))
             name, i = base, 2
             while name in taken:
                 name = f"{base[:21]}-{i}"

@@ -1,6 +1,6 @@
 # FRITZ!Box USB Bridge for Home Assistant
 
-Use USB serial devices that are plugged into a **FRITZ!Box** from **Home Assistant**. Examples are a Thread radio for the OpenThread Border Router app, or a Z-Wave stick for the Z-Wave JS app.
+Use USB serial devices that are plugged into a **FRITZ!Box** from **Home Assistant**. Examples are a Thread radio for the OpenThread Border Router app, or a Z-Wave stick for the Z-Wave JS app. Zigbee sticks for ZHA and Zigbee2MQTT are supported too, but not tested yet.
 
 The bridge speaks the protocol of the FRITZ!Box feature *USB-Fernanschluss* (USB remote connection, internally called AURA). AVM's own client for it exists only for Windows. The bridge needs no extra hardware and no modified firmware. The FRITZ!Box can sit wherever the radio works best, in the same network or at another site behind a VPN.
 
@@ -20,7 +20,7 @@ The bridge speaks the protocol of the FRITZ!Box feature *USB-Fernanschluss* (USB
 | 6660 Cable | 8.51 | ESP32-C6 running OpenThread RCP firmware (USB-Serial/JTAG, CDC-ACM), reached over WireGuard | In use with the OpenThread Border Router app since December 2026. Survives FRITZ!Box restarts with `restart_app` |
 | 7530 | 8.25 | Z-Wave stick with CP2102N (700 series), same LAN as Home Assistant | In use with the Z-Wave JS app since December 2026. An existing Z-Wave network moved over with all its devices |
 
-Other combinations will probably work, but nobody has checked them yet. Reports are welcome, whether it worked or not.
+Other combinations will probably work, but nobody has checked them yet. That includes every Zigbee stick: the bridge recognizes their protocols (EZSP, Z-Stack, deCONZ), and the setup follows the ZHA and Zigbee2MQTT documentation, but it has not run with a real one. Reports are welcome, whether it worked or not.
 
 ## Installation
 
@@ -40,7 +40,7 @@ The app runs on 64-bit Home Assistant OS and Supervised installations (aarch64, 
 - **One computer per device.** The FRITZ!Box gives each device to one computer at a time, and the bridge serves one client app per device.
 - **Latency.** Every USB transfer crosses the network.
   - Over a VPN, a USB request takes about one round trip; 40–50 ms in the tested setup.
-  - Thread and Z-Wave cope with that.
+  - Thread and Z-Wave cope with that. Zigbee should too, since its protocols are built for slow serial links, but that is untested.
   - Latency-critical or high-bandwidth devices may not.
 - **Recovery switches USB-Fernanschluss off and on.**
   - When a connection drops uncleanly, the FRITZ!Box never releases the device.
