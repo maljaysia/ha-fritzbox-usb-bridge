@@ -13,7 +13,7 @@ The FRITZ!Box can be in the same network as Home Assistant or at another site, r
 ## Before you start
 
 - **The device must use a supported USB serial chip.**
-  - CDC-ACM: ESP32 USB-Serial/JTAG, nRF52840 dongles, ConBee II, many others.
+  - CDC-ACM: ESP32 USB-Serial/JTAG and nRF52840 boards, both tested as Thread radios. The ConBee II and many others should work too, but are **not tested yet**.
   - Silicon Labs CP210x: many Z-Wave and Zigbee sticks.
   - FTDI (for example FT232R, FT230X, FT232H) and WCH CH340/CH341: supported, but **not tested yet** with real hardware.
   - PL2303 chips are not supported.
@@ -75,7 +75,7 @@ You don't need this section if you add devices in the web UI.
 | `username`, `password` | yes | The FRITZ!Box user from step 2 of the FRITZ!Box setup. |
 | `driver` | no | `auto` (default): `cdc-acm` if the device has a CDC data interface; otherwise `cp210x`, `ftdi` or `ch34x` for chips from Silicon Labs, FTDI or WCH; else `raw`. `raw` does no line setup. The `ftdi` and `ch34x` drivers are not tested yet with real hardware. |
 | `baud` | no | Line speed. Default 115200, which suits Z-Wave and most Zigbee sticks behind a UART bridge such as the CP210x. A Thread radio behind a UART bridge usually needs 460800. Devices with native USB, like the ESP32 USB-Serial/JTAG and the ConBee II, ignore it. |
-| `lines` | no | DTR/RTS at session start. `auto` (default) sets them for `cp210x`, `ftdi` and `ch34x`, as Linux does when a program opens the port. It leaves them alone for `cdc-acm`, because an ESP32 resets when they change. `on` and `off` force a state. |
+| `lines` | no | DTR/RTS at session start. `auto` (default) sets them, as Linux does when a program opens the port. An nRF52840 dongle, for example, stays silent until DTR is set. The exception is the ESP32 USB-Serial/JTAG (USB vendor ID `303a`): there they are left alone, because the chip resets when they change. `on` and `off` force a state. |
 | `framing` | no | A passive check of the device's output, counted in the log. `auto` (default) recognizes the format from the first frames and logs `framing detected: …`. If no known format shows up in the first 64 KB, the check stays off. `hdlc` (Thread/Spinel), `zwave` (Z-Wave Serial API), `ezsp` (Zigbee, Silicon Labs EZSP/ASH), `znp` (Zigbee, Texas Instruments Z-Stack), `deconz` (Zigbee, ConBee/RaspBee) and `none` set it explicitly. |
 | `depth` | no | USB read requests kept queued on the FRITZ!Box. Default 64. 16 is plenty for Z-Wave. |
 
@@ -153,7 +153,7 @@ verbose: false
 - **ZHA**: add the *Zigbee Home Automation* integration and choose to enter the serial port manually. Pick your stick's radio type: *EZSP* for Silicon Labs, *ZNP* for Texas Instruments, *deCONZ* for ConBee. As the serial device path, enter `socket://172.30.32.1:6640`.
 - **Zigbee2MQTT**: in the app's configuration under `serial`, set `port` to `tcp://172.30.32.1:6640` and `adapter` to `ember` (Silicon Labs), `zstack` (Texas Instruments) or `deconz` (ConBee). Add `restart_app` with the Zigbee2MQTT app's slug, which the web UI fills in for you.
 
-The log shows `framing detected: EZSP/ASH …`, `Z-Stack ZNP …` or `deCONZ …` once ZHA or Zigbee2MQTT talks to the stick. If the stick never answers, try `lines: on`, then `baud: 460800` or `baud: 230400`: some firmwares use a faster line speed.
+The log shows `framing detected: EZSP/ASH …`, `Z-Stack ZNP …` or `deCONZ …` once ZHA or Zigbee2MQTT talks to the stick. If the stick never answers, try `baud: 460800` or `baud: 230400`: some firmwares use a faster line speed.
 
 ### Several devices
 

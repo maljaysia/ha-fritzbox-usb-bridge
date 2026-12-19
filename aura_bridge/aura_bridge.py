@@ -43,7 +43,7 @@ from aura_soap import Aura, load_cred  # noqa: E402
 log = logging.getLogger("aura-bridge")
 CDC_ACM, CP210X, FTDI, CH34X, RAW = "cdc-acm", "cp210x", "ftdi", "ch34x", "raw"
 DRIVERS = ("auto", CDC_ACM, CP210X, FTDI, CH34X, RAW)
-VID_SILABS, VID_FTDI, VID_WCH = 0x10C4, 0x0403, 0x1A86
+VID_SILABS, VID_FTDI, VID_WCH, VID_ESPRESSIF = 0x10C4, 0x0403, 0x1A86, 0x303A
 VENDOR_DRIVERS = {VID_SILABS: CP210X, VID_FTDI: FTDI, VID_WCH: CH34X}
 # CP210x vendor requests (AN571), interface recipient, wIndex = interface number
 CP_IFC_ENABLE, CP_SET_LINE_CTL, CP_SET_MHS, CP_SET_FLOW, CP_GET_FLOW, CP_SET_BAUDRATE = 0x00, 0x03, 0x07, 0x13, 0x14, 0x1E
@@ -836,9 +836,12 @@ class Bridge:
                 "rtt_ms": round(statistics.median(self.rtt_recent)) if self.rtt_recent else None}
 
     def want_lines(self):
-        """DTR/RTS state for session start. auto: asserted for the UART bridges (as Linux does on open), left
-        alone for cdc-acm (an ESP32's USB-Serial/JTAG turns DTR/RTS changes into chip resets)."""
+        """DTR/RTS state for session start. auto: asserted, as Linux does on open (an nRF52840 RCP neither reads
+        nor sends before DTR), except on Espressif's USB-Serial/JTAG, which turns DTR/RTS changes into chip
+        resets: there they are left alone."""
         if self.a.lines == "auto":
+            if self.layout.driver == CDC_ACM:
+                return None if self.vid == VID_ESPRESSIF else True
             return True if self.layout.driver in (CP210X, FTDI, CH34X) else None
         return self.a.lines == "on"
 
@@ -1136,7 +1139,7 @@ def build_parser():
                     help=f"line speed; default {BAUD_DEFAULT} (Z-Wave, Zigbee); native USB devices such as the "
                          "ESP32 USB-Serial/JTAG ignore it")
     ap.add_argument("--lines", choices=("auto", "on", "off"), default="auto",
-                    help="DTR/RTS at session start; auto: on for cp210x, ftdi and ch34x, untouched for cdc-acm")
+                    help="DTR/RTS at session start; auto: on, except untouched on an ESP32's USB-Serial/JTAG")
     ap.add_argument("--dtr", dest="lines", action="store_const", const="on",
                     help="same as --lines on (asserting them reboots an ESP32-C6)")
     ap.add_argument("--framing", choices=("auto", *FRAMINGS, "none"), default="auto",

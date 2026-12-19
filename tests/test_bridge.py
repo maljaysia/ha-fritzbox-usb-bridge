@@ -22,7 +22,7 @@ import fake_aura_box as F  # noqa: E402
 import run  # noqa: E402
 import webui  # noqa: E402
 
-VIDPID = {"esp32c6": "303a:1001", "cp2102n": "10c4:ea60", "ft232r": "0403:6001", "ch340": "1a86:7523"}
+VIDPID = {"esp32c6": "303a:1001", "nrf52840": "1915:cafe", "cp2102n": "10c4:ea60", "ft232r": "0403:6001", "ch340": "1a86:7523"}
 logging.getLogger("aura-bridge").addHandler(logging.NullHandler())  # keep test output clean
 
 
@@ -225,10 +225,38 @@ class BridgeEndToEnd(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn(b"fake-rcp", body_)
         ctrl = [(e["bm"], e["req"], e["idx"], e["out"]) for e in s.of("control") if e["bm"] == "0x21"]
-        # SET_LINE_CODING (115200 8N1) only: lines untouched
+        # SET_LINE_CODING (115200 8N1) only: lines untouched, as a change resets an ESP32
         self.assertEqual(ctrl, [("0x21", "0x20", 0, "00c20100000008")])
         self.assertEqual([e["pipe"] for e in s.of("ep_reset")], ["0x21", "0xa1"])
         self.assertEqual(len(s.of("soap", action="DisconnectDevice")), 1)
+
+    def test_cdc_acm_nrf52840_gets_dtr(self):
+        s = Session("nrf52840")
+
+        async def body(s):
+            await until(lambda: s.bridge.ready, 10, "session")
+            return await spinel_version(s.port)
+
+        body_, ok = self.run_session(s, body)
+        self.assertTrue(ok)
+        self.assertIn(b"nrf52840", body_)
+        ctrl = [(e["req"], e["val"], e["out"]) for e in s.of("control") if e["bm"] == "0x21"]
+        self.assertEqual(ctrl, [("0x20", "0x0", "00c20100000008"),    # SET_LINE_CODING 115200 8N1
+                                ("0x22", "0x3", "")])                   # SET_CONTROL_LINE_STATE DTR+RTS
+        self.assertFalse(s.of("cdc-port-closed"))
+        self.assertEqual((s.bridge.dtr, s.bridge.rts), (True, True))
+
+    def test_cdc_acm_nrf52840_lines_off_stays_silent(self):
+        s = Session("nrf52840", extra=["--lines", "off"])
+
+        async def body(s):
+            await until(lambda: s.bridge.ready, 10, "session")
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(spinel_version(s.port), 1.5)
+
+        self.run_session(s, body)
+        self.assertTrue(s.of("cdc-port-closed"))
+        self.assertEqual([e["val"] for e in s.of("control", bm="0x21", req="0x22")], ["0x0"])
 
     def test_setup_failure_releases_device(self):
         s = Session("cp2102n", stall=0x14, extra=["--baud", "115200", "--restart-min-interval", "600"])

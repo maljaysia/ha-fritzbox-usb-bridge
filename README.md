@@ -20,6 +20,7 @@ The bridge speaks the protocol of the FRITZ!Box feature *USB-Fernanschluss* (USB
 | FRITZ!Box | FRITZ!OS | Device | Status |
 |---|---|---|---|
 | 6660 Cable | 8.51 | ESP32-C6 Super Mini running OpenThread RCP firmware (USB-Serial/JTAG, CDC-ACM), reached over WireGuard | In use with the OpenThread Border Router app since December 2026. Survives FRITZ!Box restarts with `restart_app` |
+| 6660 Cable | 8.51 | nRF52840 Super Mini running OpenThread RCP firmware (USB, CDC-ACM) | Tested with default settings: the radio answers Spinel requests and scans all 16 channels, also after a reconnect. Not yet used with the OpenThread Border Router app |
 | 7530 | 8.25 | Aeotec Z-Stick 7 (Z-Wave 700 series, CP2102N), same LAN as Home Assistant | In use with the Z-Wave JS app since December 2026. An existing Z-Wave network moved over with all its devices |
 
 Other combinations will probably work, but nobody has checked them yet. That includes every Zigbee stick: the bridge recognizes their protocols (EZSP, Z-Stack, deCONZ), and the setup follows the ZHA and Zigbee2MQTT documentation, but it has not run with a real one. It also includes every device with an FTDI or CH340/CH341 chip: those drivers follow the Linux kernel's and pass tests against a simulated chip, but have not met a real one yet. Reports are welcome, whether it worked or not.

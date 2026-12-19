@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Fake FRITZ!Box AURA endpoint for offline tests of aura_bridge.py: SOAP on :49000, data plane on :2066.
 
-Emulates one device with the request/response behaviour the bridge relies on: esp32c6 (a Thread RCP on
-CDC-ACM), or a Z-Wave controller behind a UART bridge: cp2102n, ft232r or ch340. Those answer Z-Wave Serial API
-requests only once the UART is set up like Linux does it (115200 baud, 8N1, no handshake). The ft232r puts its
+Emulates one device with the request/response behaviour the bridge relies on: a Thread RCP on CDC-ACM, esp32c6
+or nrf52840 (which, like the nRF OpenThread firmware, ignores the host until DTR is set), or a Z-Wave controller
+behind a UART bridge: cp2102n, ft232r or ch340. Those answer Z-Wave Serial API requests only once the UART is set
+up like Linux does it (115200 baud, 8N1, no handshake). The ft232r puts its
 2 status bytes in front of every 64-byte packet and splits replies into partial chunks, as the box may.
 Every event is logged as a JSON line on stdout.
 This is a test double, not a protocol reference: see docs/PROTOCOL.md for the real box.
@@ -25,6 +26,10 @@ ESP_CFG = bytes.fromhex(
     "090262000301 00c0fa080b00020202000009040000010202000005240010010424020205240600010524010301"
     "0705820340000109040100020a020000070501024000010705810240000109040200 02ffff01000705020240000107058302400001"
     .replace(" ", ""))
+NRF_DEV = bytes.fromhex("12010002000000401519feca000101020301")             # nRF52840 OpenThread RCP, USB build
+NRF_CFG = bytes.fromhex("09024b00020100a032" "080b000202020000"
+                        "090400000102020000" "0524001001" "0524010301" "04240202" "0524060001" "07058203400010"
+                        "0904010002 0a0000 00".replace(" ", "") + "07058102400000" "07050102400000")
 CP_DEV = bytes.fromhex("1201000200000040c41060ea000101020301")
 CP_CFG = bytes.fromhex("0902200001010080320904000002ff0000000705020240000007058202400000")
 FT_DEV = bytes.fromhex("120100020000000803040160000601020301")              # FT232R, bcdDevice 0x0600
@@ -37,6 +42,9 @@ PROFILES = {
                     manufacturer="Espressif",
                     dev=bytes.fromhex("12010002ef0201403a3001100101010203 01".replace(" ", "")), cfg=ESP_CFG,
                     out=0x21, inp=0xA1, uart=None),
+    "nrf52840": dict(hw="0x1915;0xCAFE;0x0100", serial="0123456789AB", name="nRF528xx OpenThread Device",
+                     manufacturer="Nordic Semiconductor", dev=NRF_DEV, cfg=NRF_CFG, out=0x21, inp=0xA1, uart=None,
+                     needs_dtr=True),
     "cp2102n": dict(hw="0x10C4;0xEA60;0x0100", serial="0123456789abcdef0123456789abcdef",
                     name="CP2102N USB to UART Bridge Controller", manufacturer="Silicon Labs", dev=CP_DEV, cfg=CP_CFG,
                     out=0x22, inp=0xA2, uart="cp210x"),
@@ -64,6 +72,7 @@ class Box:
         self.uart = {"enabled": False, "baud": None, "line": None, "flow": None, "mhs": None,   # cp210x
                      "reset": False, "latency": None, "data": None, "mctrl": None,             # ftdi (+ baud, flow)
                      "version": False, "init": False, "regs": {}}                              # ch34x
+        self.cdc_lines = 0        # SET_CONTROL_LINE_STATE: bit 0 DTR, bit 1 RTS
         self.zw = P.ZwaveDecoder()
         self.hdlc = P.HdlcDecoder()
 
@@ -140,11 +149,14 @@ class Box:
                 tag = self.pending_in.pop(0)    # a status-only packet, as the chip sends when its latency timer ends
                 self.bound.write(P.msg(P.T_BULK_IN | P.REPLY, tag, P.ST_OK, bytes([self.p["inp"]]) + FT_STATUS))
         else:
+            if self.p.get("needs_dtr") and not self.cdc_lines & 1:
+                ev(ev="cdc-port-closed", size=len(data))       # the firmware has no read pending: data is lost
+                return
             for body, ok in self.hdlc.feed(data):
                 if ok and len(body) >= 3 and body[1] == P.SPINEL_CMD_PROP_VALUE_GET:
                     prop, _ = P.spinel_unpack_uint(body, 2)
                     value = {P.SPINEL_PROP_PROTOCOL_VERSION: P.spinel_packed_uint(4) + P.spinel_packed_uint(3),
-                             P.SPINEL_PROP_NCP_VERSION: b"fake-rcp/1.0; esp32c6\x00",
+                             P.SPINEL_PROP_NCP_VERSION: f"fake-rcp/1.0; {self.a.profile}\x00".encode(),
                              P.SPINEL_PROP_RCP_API_VERSION: P.spinel_packed_uint(11)}.get(prop, b"")
                     self.out_buf += P.hdlc_encode(bytes([body[0], P.SPINEL_CMD_PROP_VALUE_IS])
                                                   + P.spinel_packed_uint(prop) + value)
@@ -230,8 +242,9 @@ class Box:
                 u["mhs"] = val
             else:
                 status = P.ST_USB_ERROR
-        elif self.a.profile == "esp32c6" and bm == 0x21 and req in (0x20, 0x22):
-            pass
+        elif not self.p["uart"] and bm == 0x21 and req in (0x20, 0x22):
+            if req == 0x22:
+                self.cdc_lines = val & 3
         else:
             status = P.ST_USB_ERROR                   # a request this device would STALL
         return P.msg(P.T_CONTROL | P.REPLY, m.tag, status, b"\x00" + data)

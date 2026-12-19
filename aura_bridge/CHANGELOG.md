@@ -5,6 +5,7 @@
 First release.
 
 - Serves USB serial devices plugged into a FRITZ!Box as TCP streams, through USB-Fernanschluss: CDC-ACM devices such as the ESP32 USB-Serial/JTAG, and sticks with a Silicon Labs CP210x. Drivers for FTDI and WCH CH340/CH341 chips are included too, but not tested yet with real hardware.
+- DTR/RTS are switched on at session start, as Linux does when a program opens the port, so that nRF52840 dongles answer. On an ESP32's USB-Serial/JTAG they are left alone, because the chip resets when they change.
 - A web UI (*Open Web UI*, optionally in the sidebar) that lists the USB devices a FRITZ!Box offers. Pick a device and the app that will use it, and the bridge fills in the rest. For the OpenThread Border Router, Z-Wave JS and Zigbee2MQTT apps, that includes the listen address, the line speed and `restart_app`. Devices are added and removed without restarting the app, and each one shows its state and what to enter in its app.
 - Several devices, on one or several FRITZ!Boxes, in one app.
 - Automatic recovery from unclean disconnects. It keeps the FRITZ!Box's printer and storage settings.
