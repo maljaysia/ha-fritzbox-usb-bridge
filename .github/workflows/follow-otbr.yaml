@@ -1,0 +1,95 @@
+name: Follow the official OpenThread Border Router app
+
+# Daily: when the official app has a new release, move the Extra Thread Border Routers app onto its
+# image, as a new version of the app. The checks run in this job, because a pull request opened with
+# GITHUB_TOKEN starts no other workflow. Then the pull request is opened and merged. If the app's
+# changelog has unreleased changes, which the new version would ship too, it is left open for review.
+#
+# Needs the repository setting Actions → General → "Allow GitHub Actions to create and approve pull
+# requests".
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: follow-otbr
+
+jobs:
+  follow:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Newest release of the official app
+        id: check
+        run: python3 .github/scripts/follow_otbr.py check >> "$GITHUB_OUTPUT"
+
+      - name: Move the app to it
+        id: bump
+        if: steps.check.outputs.new
+        env:
+          BASE: ${{ steps.check.outputs.new }}
+        run: python3 .github/scripts/follow_otbr.py bump "$BASE" >> "$GITHUB_OUTPUT"
+
+      - name: The new image exists for both architectures
+        if: steps.check.outputs.new
+        env:
+          BASE: ${{ steps.check.outputs.new }}
+        run: |
+          out=$(docker buildx imagetools inspect "ghcr.io/home-assistant/app-openthread-border-router:$BASE")
+          for p in linux/amd64 linux/arm64; do
+            echo "$out" | grep -q "Platform: *$p" || { echo "no $p image for $BASE"; exit 1; }
+          done
+
+      - name: Tests
+        if: steps.check.outputs.new
+        run: python -m unittest discover -s tests -v
+
+      - name: Lint
+        if: steps.check.outputs.new
+        uses: frenck/action-addon-linter@v2
+        with:
+          path: ./extra_otbr
+
+      - name: Build and check the image
+        if: steps.check.outputs.new
+        run: |
+          docker build -t extra-otbr-test ./extra_otbr
+          .github/scripts/check_extra_otbr_image.sh extra-otbr-test
+
+      - name: Pull request
+        if: steps.check.outputs.new
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.check.outputs.new }}
+          VERSION: ${{ steps.bump.outputs.version }}
+          UNRELEASED: ${{ steps.check.outputs.unreleased }}
+        run: |
+          branch="follow-otbr/$BASE"
+          title="Extra Thread Border Routers $VERSION: official app $BASE"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -am "$title"
+          git push --force origin "$branch"
+          if ! gh pr view "$branch" --json state --jq .state 2>/dev/null | grep -q OPEN; then
+            body="The official OpenThread Border Router app has a new release, $BASE. This builds the Extra Thread Border Routers app on its image, as version $VERSION. Tests, lint and the image check passed in the workflow run."
+            if [ -n "$UNRELEASED" ]; then
+              body="$body
+
+          Not merged automatically: the app's changelog had unreleased changes, which this version ships too."
+            fi
+            gh pr create --head "$branch" --title "$title" --body "$body"
+          fi
+          if [ -z "$UNRELEASED" ]; then
+            gh pr merge "$branch" --squash --delete-branch
+          fi

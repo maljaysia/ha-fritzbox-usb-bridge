@@ -1,0 +1,28 @@
+configuration:
+  radios:
+    name: Radios
+    description: >-
+      One border router per Thread radio. The FRITZ!Box USB Bridge fills this in when you choose
+      this app for a Thread radio in its web UI.
+    fields:
+      name:
+        name: Name
+        description: A short name for the radio (a-z, 0-9, _ and -), e.g. thread-2.
+      network_device:
+        name: Network device
+        description: >-
+          The radio's address as host:port, e.g. 127.0.0.1:6640 for a radio the FRITZ!Box USB Bridge
+          serves there.
+  firewall:
+    name: Firewall
+    description: >-
+      As in the official app: from outside the Thread network, unicast traffic reaches only the
+      Thread network's own addresses.
+  otbr_log_level:
+    name: Log level
+    description: The log level of each otbr-agent.
+  backbone_interface:
+    name: Backbone interface
+    description: >-
+      The network interface the border routers use, e.g. end0. Leave it empty for the host's
+      primary interface.

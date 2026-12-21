@@ -1,0 +1,43 @@
+name: "Extra Thread Border Routers"
+description: "More OpenThread border routers, one per Thread radio on the network (e.g. from the FRITZ!Box USB Bridge), all in one Thread network"
+version: "1.0.0"
+slug: extra_otbr
+url: "https://github.com/novag/ha-fritzbox-usb-bridge"
+
+arch:
+  - aarch64
+  - amd64
+
+# As the official OpenThread Border Router app: the border routers need the host's network (Thread
+# interfaces, routes, router advertisements, mDNS, TREL) and its name (mDNS host names).
+host_network: true
+host_uts: true
+startup: services
+# Each otbr-agent gets up to 10 s to remove its Thread interface.
+timeout: 30
+privileged:
+  - IPC_LOCK
+  - NET_ADMIN
+  - NET_RAW
+devices:
+  - /dev/net/tun
+
+# Supervisor API: the app's own address and host name, the host's primary network interface, and
+# whether the official app runs (its border router should start first).
+hassio_api: true
+# Home Assistant API: add each border router with the OpenThread Border Router integration's setup,
+# and remove its entry when its radio is removed.
+homeassistant_api: true
+
+options:
+  radios: []
+  firewall: true
+  otbr_log_level: notice
+
+schema:
+  radios:
+    - name: match(^[a-z0-9_-]{1,24}$)
+      network_device: str
+  firewall: bool
+  otbr_log_level: list(debug|info|notice|warning|error|critical|alert|emergency)
+  backbone_interface: str?

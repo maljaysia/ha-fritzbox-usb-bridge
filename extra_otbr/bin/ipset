@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# otbr-agent runs "ipset" with fixed set names (otbr-ingress-...). Those sets are shared by every
+# container on the host network, and the official OpenThread Border Router app uses them. This
+# wrapper comes first in each otbr-agent's PATH and gives each instance its own sets:
+# otbr-ingress-allow-dst becomes otbr<OTBR_INSTANCE>-ingress-allow-dst, and so on.
+n=$#
+while [ "$n" -gt 0 ]; do
+    a=$1
+    shift
+    case $a in otbr-ingress-*) a="otbr${OTBR_INSTANCE:?}-${a#otbr-}" ;; esac
+    set -- "$@" "$a"
+    n=$((n - 1))
+done
+exec "${IPSET_BIN:-/usr/sbin/ipset}" "$@"
