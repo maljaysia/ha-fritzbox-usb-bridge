@@ -251,7 +251,7 @@ class WebUI:
         self.standalone = api is None
         self.password, self.listen_host = password or None, listen_host
         self.login_check, self.port_check = login_check, port_check
-        self.apps, self.apps_at = [], 0.0
+        self.apps, self.apps_at = [], None     # apps_at: time.monotonic() of the last listing
         self.server = None
         self.extra_lock = asyncio.Lock()        # read, change, save the extra app's options
         self.restart_lock = asyncio.Lock()
@@ -365,7 +365,7 @@ class WebUI:
     async def installed_apps(self):
         if self.standalone:     # no apps: offer the services
             return [{"slug": s, "name": p["label"], "state": "started"} for s, p in SERVICES.items()]
-        if time.monotonic() - self.apps_at > 60:
+        if self.apps_at is None or time.monotonic() - self.apps_at > 60:
             try:
                 apps = await B.blocking(self.api.installed_apps)
                 self.apps = sorted((a for a in apps if a.get("slug") != self.own_slug),

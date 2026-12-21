@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "aura_bridge"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -698,7 +699,8 @@ class ExtraApp(unittest.TestCase):
         self.assertNotIn("one device at a time", two.hint(d))       # it takes any number
         self.assertEqual(webui.radio_for(dict(d, listen="0.0.0.0:6639")),
                          {"name": "thread-2", "network_device": "127.0.0.1:6639"})
-        state = asyncio.run(ui.api_state())
+        with mock.patch.object(webui.time, "monotonic", return_value=5.0):   # just after a boot
+            state = asyncio.run(ui.api_state())
         self.assertIn(self.SLUG, state["presets"])
         self.assertEqual(state["apps"][-1]["slug"], "core_zwave_js")    # the known apps first, extra included
         self.assertEqual(webui.app_preset("local_extra_otbr"), webui.EXTRA_OTBR)
