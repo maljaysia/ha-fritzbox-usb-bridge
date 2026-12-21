@@ -5,6 +5,8 @@
 - The bridge also runs without Home Assistant's Supervisor, for example in Docker next to Home Assistant Container or on a NAS, with the same web UI. There, the web UI asks for a password (`WEB_PASSWORD`). It offers services instead of apps (OpenThread Border Router, Z-Wave JS UI, Zigbee2MQTT) and shows how to connect each one. See [docs/docker.md](https://github.com/novag/ha-fritzbox-usb-bridge/blob/main/docs/docker.md).
 - Setup hints in the web UI are easier to follow: addresses and commands stand on lines of their own with a *Copy* button, and options are named as the app's Configuration tab shows them.
 - When two devices are set up for the same app, their cards say so: the OpenThread Border Router, Z-Wave JS and Zigbee2MQTT apps each use one device at a time.
+- More than one Thread radio: the new **Extra Thread Border Routers** app in this repository runs one more border router for each extra radio, in the same Thread network. Choose it in the web UI, and the bridge adds the radio to that app's configuration and restarts the app; removing the device takes the radio out again. Once a device is set up for the OpenThread Border Router app, the web UI suggests the new app for the next Thread radio.
+- The web UI recognizes Nordic radios (USB vendor ID `1915`, for example nRF52840 dongles) as Thread radios.
 
 ## 1.0.0
 

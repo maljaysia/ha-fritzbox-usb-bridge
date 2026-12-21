@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Minimal Home Assistant Supervisor API client: read another app's state, and start it.
+"""Minimal Home Assistant Supervisor API client: read another app's state and options, change its
+options, start or restart it.
 
 Inside a Home Assistant app the Supervisor API is reached over the app's own Unix socket, given in
 SUPERVISOR_SOCKET; the socket identifies the app, so no token is sent. Supervisor versions without
 that socket get the older TCP API at http://supervisor with the SUPERVISOR_TOKEN instead (Supervisor
-now warns about TCP use and will drop it). Reading an app's info needs `hassio_api: true`; starting
-another app also needs `hassio_role: manager` in the calling app's config.yaml.
+now warns about TCP use and will drop it). Reading an app's info needs `hassio_api: true`; changing,
+starting or restarting another app also needs `hassio_role: manager` in the calling app's config.yaml.
 """
 import http.client
 import json
@@ -83,6 +84,22 @@ def app_state(slug, timeout=10):
 def start_app(slug, timeout=180):
     """Returns once the app has started (the Supervisor waits for its startup)."""
     _call("POST", f"/addons/{slug}/start", timeout)
+
+
+def restart_app(slug, timeout=180):
+    """Returns once the app has started again."""
+    _call("POST", f"/addons/{slug}/restart", timeout)
+
+
+def app_info(slug, timeout=10):
+    """Another app's info: state, and options (its saved ones over the defaults)."""
+    return _call("GET", f"/addons/{slug}/info", timeout)
+
+
+def set_app_options(slug, options, timeout=20):
+    """Save another app's options, all of them; the app uses them from its next start. The Supervisor
+    checks them against that app's schema."""
+    _call("POST", f"/addons/{slug}/options", timeout, {"options": options})
 
 
 def installed_apps(timeout=10):

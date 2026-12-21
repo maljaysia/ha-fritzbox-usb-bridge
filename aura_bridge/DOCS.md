@@ -43,6 +43,7 @@ The FRITZ!Box offers a device only while it is plugged in. You can configure the
    - A device that another computer uses, or that is already added, is marked as such.
 3. Pick the device, then the app that will use it. The bridge suggests one from the product name and USB ID.
    - For the **OpenThread Border Router**, **Z-Wave JS** and **Zigbee2MQTT** apps, the bridge fills in everything: the address it serves the device on, the line speed, and restarting the app after a FRITZ!Box restart.
+   - For the **Extra Thread Border Routers** app from this repository, the bridge also adds the radio to that app's configuration and restarts it, so there is nothing to enter. See "More than one Thread radio" below.
    - For any other app, or for Home Assistant itself (ZHA), it picks a free address on the internal app network.
    - *Advanced settings* shows the values it chose. You can change them there.
 4. The first time you add a device on a FRITZ!Box, enter the login of the FRITZ!Box user from the setup above. The bridge checks the login before it saves anything.
@@ -107,6 +108,20 @@ verbose: false
 ```
 
 In the OpenThread Border Router app's Configuration tab, enter `127.0.0.1:6638` as *Network Device* (`network_device`). The app also requires a *Device*. Any serial device from its list works as a placeholder, because *Network Device* takes precedence. The app uses one radio at a time.
+
+### More than one Thread radio
+
+The OpenThread Border Router app takes one radio. For more radios, for example on other floors or at other sites, install the **Extra Thread Border Routers** app from this repository. It runs one more border router for each radio, next to the official app's, and all of them form one Thread network.
+
+In the web UI, choose *Extra Thread Border Routers* as the app for the radio. The bridge then keeps that app's list of radios:
+
+- Adding a device adds the radio to the app's *Radios* and restarts the app, or starts it if it is stopped.
+- Removing the device takes the radio out again and restarts the app if it runs.
+- The app then adds or removes the border router in Home Assistant by itself.
+
+Restarting the app briefly restarts all of its border routers. The official app's border router keeps running.
+
+Devices you set up on the *Configuration* tab instead are not synchronized. For those, set `restart_app` to the app's slug, for example `385788ac_extra_otbr`, and add the radio to the app's *Radios* yourself. That app's Documentation tab has the details.
 
 ### Example: Z-Wave stick
 
@@ -207,7 +222,7 @@ Set `restart_app` to prevent this. Once the device is back, the bridge checks th
 
 The bridge leaves an app alone that you stopped yourself. If an app crashes 3 times in a row although its device is connected, the bridge gives up and logs an error until that app connects again.
 
-To start other apps, the bridge needs the Supervisor role *manager*. That is why Home Assistant shows this app with a lower security rating. The bridge uses that role only to read the state of the `restart_app` apps and to start them.
+To start other apps, the bridge needs the Supervisor role *manager*. That is why Home Assistant shows this app with a lower security rating. The bridge uses that role only to read the state of the `restart_app` apps and to start them. For the Extra Thread Border Routers app, it also reads and changes that app's list of radios and restarts it.
 
 ## Troubleshooting
 

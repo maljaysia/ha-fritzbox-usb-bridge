@@ -26,8 +26,9 @@ panel_title: FRITZ!Box USB
 
 # Supervisor API: save the devices added in the web UI, list the installed
 # apps, and for `restart_app` read that app's state and start it again after
-# it crashed while its device was away. Starting another app needs the
-# manager role.
+# it crashed while its device was away. For the Extra Thread Border Routers
+# app, also change its list of radios and restart it. Starting, changing or
+# restarting another app needs the manager role.
 hassio_api: true
 hassio_role: manager
 

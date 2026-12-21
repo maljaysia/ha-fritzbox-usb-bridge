@@ -606,5 +606,163 @@ class WebDefaults(unittest.TestCase):
         self.assertEqual(webui.why(RuntimeError("login failed (block time 4 s)")), "login failed (block time 4 s)")
 
 
+class FakeManager:
+    def __init__(self, devices=()):
+        self.devices = [dict(d) for d in devices]
+
+    async def add(self, d):
+        self.devices.append(d)
+
+    async def remove(self, name):
+        self.devices = [d for d in self.devices if d["name"] != name]
+
+    def login_for(self, box):
+        return ("u", "p")
+
+    def status(self):
+        return [dict(d) for d in self.devices]
+
+
+class FakeApps:
+    """The Supervisor API as the web UI uses it for the extra app: its options and state."""
+    Error = supervisor_api.Error
+
+    def __init__(self, radios=(), state="started", fail_save=False):
+        self.options = {"radios": [dict(r) for r in radios], "firewall": True, "otbr_log_level": "notice"}
+        self.state, self.fail_save, self.calls = state, fail_save, []
+
+    def installed_apps(self):
+        return [{"slug": s, "name": s, "state": "started"}
+                for s in ("core_openthread_border_router", "385788ac_extra_otbr", "core_zwave_js")]
+
+    def app_info(self, slug):
+        self.calls.append("info")
+        return {"state": self.state, "options": json.loads(json.dumps(self.options))}
+
+    def set_app_options(self, slug, options):
+        self.calls.append("save")
+        if self.fail_save:
+            raise self.Error("HTTP 400: does not match the schema", 400)
+        self.options = options
+
+    def app_state(self, slug):
+        self.calls.append("state")
+        return self.state
+
+    def restart_app(self, slug):
+        self.calls.append("restart")
+
+    def start_app(self, slug):
+        self.calls.append("start")
+
+
+class ExtraApp(unittest.TestCase):
+    """The Extra Thread Border Routers app: the bridge keeps its list of radios."""
+    SLUG = "385788ac_extra_otbr"
+    OTBR = {"name": "thread", "box": "fritz.box", "vidpid": "303a:1001", "listen": "127.0.0.1:6638",
+            "restart_app": "core_openthread_border_router", "baud": 460800}
+
+    def ui(self, api, devices=()):
+        return webui.WebUI(FakeManager(devices), "172.30.32.1", 8099, api=api, own_slug="385788ac_aura_bridge",
+                           port_check=lambda host, port: True)
+
+    @staticmethod
+    def run_ui(ui, coro):
+        async def go():
+            r = await coro
+            while ui.tasks:                     # the restart runs in the background
+                await asyncio.gather(*ui.tasks)
+            return r
+        return asyncio.run(go())
+
+    def add(self, ui, **kw):
+        return self.run_ui(ui, ui.api_add(dict({"box": "fritz.box", "vidpid": "303a:1001", "app": self.SLUG}, **kw)))
+
+    def test_guess(self):
+        otbr, extra = "core_openthread_border_router", self.SLUG
+        esp = {"vidpid": "303a:1001", "manufacturer": "Espressif", "name": "USB JTAG/serial debug unit"}
+        nordic = {"vidpid": "1915:cafe", "manufacturer": "Nordic Semiconductor", "name": "nRF528xx OpenThread"}
+        for d in (esp, nordic):
+            self.assertEqual(webui.guess_app(d, {otbr, extra}), otbr)
+            self.assertEqual(webui.guess_app(d, {otbr, extra}, used={otbr}), extra)    # the second radio
+            self.assertEqual(webui.guess_app(d, {otbr}, used={otbr}), otbr)
+            self.assertEqual(webui.guess_app(d, {extra}), extra)
+
+    def test_preset(self):
+        ui = self.ui(FakeApps(), devices=[self.OTBR])
+        d = ui.build({"box": "fritz.box", "vidpid": "303a:1001", "app": self.SLUG})
+        self.assertEqual((d["name"], d["listen"], d["baud"], d["restart_app"]),
+                         ("thread-2", "127.0.0.1:6639", 460800, self.SLUG))
+        self.assertTrue(ui.hint(d).startswith("Nothing to enter."))
+        two = self.ui(FakeApps(), devices=[dict(d), dict(d, name="thread-3", listen="127.0.0.1:6640")])
+        self.assertNotIn("one device at a time", two.hint(d))       # it takes any number
+        self.assertEqual(webui.radio_for(dict(d, listen="0.0.0.0:6639")),
+                         {"name": "thread-2", "network_device": "127.0.0.1:6639"})
+        state = asyncio.run(ui.api_state())
+        self.assertIn(self.SLUG, state["presets"])
+        self.assertEqual(state["apps"][-1]["slug"], "core_zwave_js")    # the known apps first, extra included
+        self.assertEqual(webui.app_preset("local_extra_otbr"), webui.EXTRA_OTBR)
+
+    def test_add(self):
+        api = FakeApps(radios=[{"name": "other", "network_device": "192.168.1.5:6638"}])
+        ui = self.ui(api, devices=[self.OTBR])
+        r = self.add(ui)
+        self.assertEqual(r["device"]["name"], "thread-2")
+        self.assertEqual(api.options["radios"], [{"name": "other", "network_device": "192.168.1.5:6638"},
+                                                 {"name": "thread-2", "network_device": "127.0.0.1:6639"}])
+        self.assertEqual(api.options["otbr_log_level"], "notice")       # the other options stay
+        self.assertEqual(api.calls, ["info", "save", "state", "restart"])
+        # Removing it takes the radio out again; a stopped app isn't started for that.
+        api.state, api.calls = "stopped", []
+        r = self.run_ui(ui, ui.api_remove({"name": "thread-2"}))
+        self.assertEqual(r, {"removed": "thread-2"})
+        self.assertEqual(api.options["radios"], [{"name": "other", "network_device": "192.168.1.5:6638"}])
+        self.assertEqual(api.calls, ["info", "save", "state"])
+        # Removing a device for another app leaves the extra app alone.
+        api.calls = []
+        self.run_ui(ui, ui.api_remove({"name": "thread"}))
+        self.assertEqual(api.calls, [])
+
+    def test_add_to_a_stopped_app_starts_it(self):
+        api = FakeApps(state="stopped")
+        self.add(self.ui(api))
+        self.assertEqual(api.calls, ["info", "save", "state", "start"])
+        # Already listed (added in the app's own configuration): nothing to save or restart.
+        api = FakeApps(radios=[{"name": "thread", "network_device": "127.0.0.1:6638"}])
+        self.add(self.ui(api))
+        self.assertEqual(api.calls, ["info", "state"])
+
+    def test_name_or_address_taken_in_the_app(self):
+        for taken in ({"name": "thread", "network_device": "192.168.1.5:6638"},
+                      {"name": "elsewhere", "network_device": "127.0.0.1:6638"}):
+            api = FakeApps(radios=[taken])
+            ui = self.ui(api)
+            with self.assertRaises(webui.HttpError) as cm:
+                self.add(ui)
+            self.assertIn("already has a radio", str(cm.exception))
+            self.assertEqual(ui.mgr.devices, [])                        # nothing saved
+            self.assertEqual(api.calls, ["info"])
+
+    def test_app_refuses_the_options(self):
+        api = FakeApps(fail_save=True)
+        ui = self.ui(api)
+        r = self.add(ui)
+        self.assertEqual([d["name"] for d in ui.mgr.devices], ["thread"])  # the device works anyway
+        self.assertIn("could not change the Extra Thread Border Routers app's configuration", r["hint"])
+        self.assertIn("name `thread` and network_device `127.0.0.1:6638`", r["hint"])
+        self.assertEqual(api.calls, ["info", "save"])
+
+    def test_restarts_merge(self):
+        api = FakeApps()
+        ui = self.ui(api)
+
+        async def go():
+            ui.restart_soon(self.SLUG, restart=False, start=True)
+            ui.restart_soon(self.SLUG, restart=True, start=False)
+            await asyncio.gather(*ui.tasks)
+        asyncio.run(go())
+        self.assertEqual(api.calls, ["state", "restart"])
+
+
 if __name__ == "__main__":
     unittest.main()

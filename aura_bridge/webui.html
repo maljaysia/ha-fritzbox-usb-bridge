@@ -368,8 +368,8 @@ async function refresh() {
 async function removeDevice(name) {
   if (!confirm(`Remove the device "${name}"? The ${word("app", "service")} that uses it loses its connection.`)) return;
   try {
-    await api("api/remove", { name });
-    message("ok", `Removed ${name}.`);
+    const r = await api("api/remove", { name });
+    message("ok", r.note ? [`Removed ${name}.`, h("div", { class: "hint" }, hintNodes(r.note))] : `Removed ${name}.`);
     await refresh();
   } catch (e) { message("err", e.message); }
 }

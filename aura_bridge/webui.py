@@ -14,6 +14,9 @@ JSON API, all relative to the page:
   POST api/add              the same, plus username/password for a box without a configured device
   POST api/remove           {name}
 
+For the Extra Thread Border Routers app, the bridge also keeps the app's list of radios: adding or
+removing a device for it changes that list and restarts the app.
+
 POST bodies must be application/json: a cross-site form can't send that without a CORS preflight.
 """
 import asyncio
@@ -70,6 +73,16 @@ PRESETS = {
     "45df7312_zigbee2mqtt": Z2M,
     "45df7312_zigbee2mqtt_edge": Z2M | {"label": "Zigbee2MQTT Edge"},
 }
+# This repository's second app. Its slug starts with the repository's ID, which depends on the URL it
+# was added with: matched by the end. It takes any number of radios ("multi"): the bridge keeps the
+# app's list of radios in step with its devices for it and restarts the app.
+EXTRA_OTBR_SLUG = "_extra_otbr"
+EXTRA_OTBR = {
+    "label": "Extra Thread Border Routers", "name": "thread", "host": "127.0.0.1", "baud": 460800,
+    "address": "{listen}", "multi": True,
+    "hint": "Nothing to enter. The bridge lists this radio in the Extra Thread Border Routers app's "
+            "configuration and restarts that app, which runs a border router for the radio, adds it to "
+            "Home Assistant and joins it to your preferred Thread network."}
 GENERIC = {"host": "172.30.32.1", "address": "socket://{listen}",
            "hint": "For ZHA: add the Zigbee Home Automation integration, choose to enter the serial port "
                    "manually, pick your stick's radio type, and enter this as the serial device path:\n"
@@ -169,24 +182,45 @@ def is_zigbee(text, vidpid=""):
     return bool(ZIGBEE.search(text or "")) or vidpid.startswith(VID_DRESDEN)
 
 
-def guess_app(d, installed):
+def is_extra_otbr(slug):
+    return (slug or "").endswith(EXTRA_OTBR_SLUG)
+
+
+def app_preset(slug):
+    """The preset for an app the bridge knows how to set up, or None."""
+    return PRESETS.get(slug or "") or (EXTRA_OTBR if is_extra_otbr(slug) else None)
+
+
+def guess_app(d, installed, used=()):
     """The app (or, standalone, the service) a device from the box's list is most likely for: an installed
     app's slug or a SERVICES key, "" for ZHA, or None for no guess. Products named after Zigbee or Z-Wave
-    first, then the USB vendor."""
+    first, then the USB vendor. used: the apps the configured devices are for. The OpenThread Border
+    Router app takes one radio: once a device is set up for it, a Thread radio goes to the extra app."""
     text = f"{d.get('manufacturer') or ''} {d.get('name') or ''}"
     if is_zigbee(text, d["vidpid"]):
         order = ("45df7312_zigbee2mqtt", "45df7312_zigbee2mqtt_edge", "zigbee2mqtt", "")
     elif ZWAVE.search(text) or d["vidpid"].startswith("10c4:"):   # a plain CP210x: Z-Wave is likelier
         order = ("core_zwave_js", "zwave_js")
-    elif d["vidpid"].startswith("303a:"):                          # Espressif: a Thread radio
-        order = ("core_openthread_border_router", "openthread_border_router")
+    elif d["vidpid"].startswith(("303a:", "1915:")):               # Espressif or Nordic: a Thread radio
+        otbr = "core_openthread_border_router"
+        extra = tuple(sorted(s for s in installed if is_extra_otbr(s)))
+        order = (() if otbr in used else (otbr,)) + extra + (otbr, "openthread_border_router")
     else:
         return None
     return next((s for s in order if s == "" or s in installed), None)
 
 
 def preset_for(d):
-    return PRESETS.get(d.get("restart_app") or "") or SERVICES.get(d.get("service") or "") or GENERIC
+    return app_preset(d.get("restart_app")) or SERVICES.get(d.get("service") or "") or GENERIC
+
+
+def radio_for(d):
+    """Device d as an entry in the extra app's list of radios. The app shares the host's network, as
+    the bridge does: an address on all interfaces is reached on 127.0.0.1."""
+    host, _, port = d["listen"].rpartition(":")
+    if host in ("", "0.0.0.0", "::", "[::]"):
+        host = "127.0.0.1"
+    return {"name": d["name"], "network_device": f"{host}:{port}"}
 
 
 def hint_for(d, key="hint"):
@@ -219,6 +253,10 @@ class WebUI:
         self.login_check, self.port_check = login_check, port_check
         self.apps, self.apps_at = [], 0.0
         self.server = None
+        self.extra_lock = asyncio.Lock()        # read, change, save the extra app's options
+        self.restart_lock = asyncio.Lock()
+        self.restart_due = {}                   # extra app -> (restart, start) of a restart not begun yet
+        self.tasks = set()
 
     async def start(self):
         self.server = await asyncio.start_server(self.handle, self.host, self.port)
@@ -331,7 +369,7 @@ class WebUI:
             try:
                 apps = await B.blocking(self.api.installed_apps)
                 self.apps = sorted((a for a in apps if a.get("slug") != self.own_slug),
-                                   key=lambda a: (a["slug"] not in PRESETS, (a.get("name") or "").lower()))
+                                   key=lambda a: (app_preset(a["slug"]) is None, (a.get("name") or "").lower()))
                 self.apps_at = time.monotonic()
             except Exception as e:  # noqa: BLE001 - the list is a convenience
                 log.warning("cannot list installed apps: %s", e)
@@ -351,8 +389,9 @@ class WebUI:
         for d in self.mgr.devices:
             if d.get("box") and d["box"] not in boxes:
                 boxes.append(d["box"])
+        known = SERVICES if self.standalone else set(PRESETS) | {a["slug"] for a in apps if is_extra_otbr(a["slug"])}
         return {"devices": devices, "boxes": boxes, "apps": apps, "standalone": self.standalone,
-                "presets": sorted(SERVICES if self.standalone else PRESETS)}
+                "presets": sorted(known)}
 
     @staticmethod
     def box_arg(body):
@@ -375,11 +414,13 @@ class WebUI:
         configured = {(d.get("box"), d.get("vidpid"), d.get("serial") or ""): d["name"] for d in self.mgr.devices}
         loose = {(d.get("box"), d.get("vidpid")): d["name"] for d in self.mgr.devices if not d.get("serial")}
         installed = {a["slug"] for a in await self.installed_apps()}
+        used = {d.get("restart_app") for d in self.mgr.devices}
         out = []
         for d in offered:
             name = configured.get((box, d["vidpid"], d["serial"])) or loose.get((box, d["vidpid"]))
             out.append({k: d[k] for k in ("vidpid", "serial", "name", "manufacturer", "status", "client_ip")}
-                       | {"configured": name, "ours": d["client_ip"] == ours, "guess": guess_app(d, installed)})
+                       | {"configured": name, "ours": d["client_ip"] == ours,
+                          "guess": guess_app(d, installed, used)})
         return {"box": box, "devices": out, "has_login": self.mgr.login_for(box) is not None}
 
     def build(self, body):
@@ -396,7 +437,7 @@ class WebUI:
         else:
             if app and (not re.match(r"^[a-z0-9_]{1,64}$", app) or app == self.own_slug):
                 raise HttpError(400, "Choose the app from the list.")
-            preset = PRESETS.get(app) or GENERIC
+            preset = app_preset(app) or GENERIC
         taken = {d.get("name") for d in self.mgr.devices}
         name = (body.get("name") or "").strip()
         if not name:
@@ -441,10 +482,11 @@ class WebUI:
 
     def hint(self, d):
         """hint_for(d), plus a note when another device is set up for the same app: the apps the bridge
-        knows use one device at a time. Standalone, a service can run once per device: no note."""
+        knows use one device at a time, except the extra app. Standalone, a service can run once per
+        device: no note."""
         text = hint_for(d)
-        preset = PRESETS.get(d.get("restart_app") or "")
-        if self.standalone or not preset:
+        preset = app_preset(d.get("restart_app"))
+        if self.standalone or not preset or preset.get("multi"):
             return text
         others = [f"{o['name']} ({hint_for(o, 'address')})" for o in self.mgr.devices
                   if o.get("restart_app") == d["restart_app"] and o.get("name") != d.get("name")]
@@ -476,23 +518,119 @@ class WebUI:
         d.update(username=user, password=password)
         # Inside Home Assistant only the schema's fields; standalone, the service too.
         d = {k: d[k] for k in FIELDS + (("service",) if self.standalone else ()) if k in d}
-        try:
-            await self.mgr.add(d)
-        except ValueError as e:
-            raise HttpError(400, str(e)) from None
-        except Exception as e:  # noqa: BLE001 - e.g. the Supervisor rejected the options
-            raise HttpError(400, f"Could not save the configuration: {e}") from None
+        slug, note = self.extra_slug(d), ""
+        async with self.extra_lock:
+            # For the extra app, first check that it can take the radio: then nothing is saved if not.
+            extra = await self.radios_adding(slug, d) if slug else None
+            try:
+                await self.mgr.add(d)
+            except ValueError as e:
+                raise HttpError(400, str(e)) from None
+            except Exception as e:  # noqa: BLE001 - e.g. the Supervisor rejected the options
+                raise HttpError(400, f"Could not save the configuration: {e}") from None
+            if slug:
+                note = await self.save_radios(slug, *extra, start=True)
         log.info("device %s added from the web UI", d["name"])
+        if note:
+            r = radio_for(d)
+            note = (f"\n{note} In the Extra Thread Border Routers app's Configuration tab, add it under radios "
+                    f"with name `{r['name']}` and network_device `{r['network_device']}`.")
         shown = {k: v for k, v in d.items() if k != "password"}
-        return {"device": shown, "hint": self.hint(d)}
+        return {"device": shown, "hint": self.hint(d) + note}
 
     async def api_remove(self, body):
         name = body.get("name") or ""
-        try:
-            await self.mgr.remove(name)
-        except ValueError as e:
-            raise HttpError(400, str(e)) from None
-        except Exception as e:  # noqa: BLE001
-            raise HttpError(400, f"Could not save the configuration: {e}") from None
+        d = next((x for x in self.mgr.devices if x.get("name") == name), None)
+        slug, note = self.extra_slug(d) if d else None, ""
+        async with self.extra_lock:
+            try:
+                await self.mgr.remove(name)
+            except ValueError as e:
+                raise HttpError(400, str(e)) from None
+            except Exception as e:  # noqa: BLE001
+                raise HttpError(400, f"Could not save the configuration: {e}") from None
+            if slug:
+                note = await self.remove_radio(slug, d)
         log.info("device %s removed from the web UI", name)
-        return {"removed": name}
+        return {"removed": name} | ({"note": note} if note else {})
+
+    # ---------- the extra app: its list of radios follows the devices set up for it ----------
+    def extra_slug(self, d):
+        slug = d.get("restart_app") or ""
+        return slug if not self.standalone and is_extra_otbr(slug) else None
+
+    async def radios_adding(self, slug, d):
+        """(the extra app's options with device d's radio in them, whether that changes them). HttpError
+        if the app's options can't be read, or the app has another radio by that name or at that address."""
+        try:
+            opts = (await B.blocking(self.api.app_info, slug)).get("options")
+        except self.api.Error as e:
+            raise HttpError(400, f"Could not read the configuration of the Extra Thread Border Routers app: "
+                                 f"{e}") from None
+        opts = dict(opts) if isinstance(opts, dict) else {}
+        radios = [o for o in opts.get("radios") or [] if isinstance(o, dict)]
+        r = radio_for(d)
+        for o in radios:
+            same_name, same_address = o.get("name") == r["name"], o.get("network_device") == r["network_device"]
+            if same_name != same_address:
+                raise HttpError(400, f"The Extra Thread Border Routers app already has a radio "
+                                     f"{o.get('name')} at {o.get('network_device')}. Enter another "
+                                     f"{'name' if same_name else 'address'} under Advanced settings.")
+        new = [o for o in radios if o.get("name") != r["name"]] + [r]
+        return dict(opts, radios=new), new != radios
+
+    async def remove_radio(self, slug, d):
+        """Take device d's radio out of the extra app's options. Returns why that failed, or ""."""
+        r = radio_for(d)
+        try:
+            opts = (await B.blocking(self.api.app_info, slug)).get("options")
+        except self.api.Error as e:
+            log.warning("could not read the options of app %s: %s", slug, e)
+            return f"The bridge could not read the Extra Thread Border Routers app's configuration ({e})."
+        opts = dict(opts) if isinstance(opts, dict) else {}
+        radios = [o for o in opts.get("radios") or [] if isinstance(o, dict)]
+        new = [o for o in radios if (o.get("name"), o.get("network_device")) != (r["name"], r["network_device"])]
+        if new == radios:
+            return ""
+        note = await self.save_radios(slug, dict(opts, radios=new), True, start=False)
+        return f"{note} Remove radio {r['name']} in that app's Configuration tab." if note else ""
+
+    async def save_radios(self, slug, opts, changed, start):
+        """Save the extra app's options if they changed, then restart it in the background (start: also
+        start it when it isn't running). Returns why saving failed, or ""."""
+        if changed:
+            try:
+                await B.blocking(self.api.set_app_options, slug, opts)
+            except self.api.Error as e:
+                log.warning("could not save the options of app %s: %s", slug, e)
+                return f"The bridge could not change the Extra Thread Border Routers app's configuration ({e})."
+            log.info("app %s: radios %s", slug, ", ".join(o.get("name", "?") for o in opts["radios"]) or "none")
+        self.restart_soon(slug, restart=changed, start=start)
+        return ""
+
+    def restart_soon(self, slug, restart, start):
+        """Restart the extra app if it runs and `restart`, start it if it doesn't and `start`. In the
+        background: a restart stops and starts all its border routers. Requests made while one waits
+        for its turn are merged into it."""
+        waiting = slug in self.restart_due
+        r, s = self.restart_due.get(slug, (False, False))
+        self.restart_due[slug] = (r or restart, s or start)
+        if not waiting:
+            task = asyncio.create_task(self.restart_extra(slug))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+
+    async def restart_extra(self, slug):
+        async with self.restart_lock:
+            restart, start = self.restart_due.pop(slug)
+            try:
+                state = await B.blocking(self.api.app_state, slug)
+                if state in ("started", "startup"):
+                    if restart:
+                        log.info("restarting app %s for its new list of radios", slug)
+                        await B.blocking(self.api.restart_app, slug)
+                elif start:
+                    log.info("starting app %s (was %s)", slug, state)
+                    await B.blocking(self.api.start_app, slug)
+            except self.api.Error as e:
+                log.warning("could not restart app %s: %s", slug, e)

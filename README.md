@@ -4,6 +4,8 @@ Use USB serial devices that are plugged into a **FRITZ!Box** from **Home Assista
 
 ![The app's web UI with two devices: a Thread radio for the OpenThread Border Router and a Z-Wave stick for Z-Wave JS, both working](docs/web-ui.png)
 
+The repository has a second app, **Extra Thread Border Routers**. The official OpenThread Border Router app takes one Thread radio; this app runs one more border router for each extra radio, all in one Thread network. The bridge sets it up for you. See [extra_otbr/DOCS.md](extra_otbr/DOCS.md).
+
 The bridge speaks the protocol of the FRITZ!Box feature *USB-Fernanschluss* (USB remote connection, internally called AURA). AVM's own client for it exists only for Windows. The bridge needs no extra hardware and no modified firmware. The FRITZ!Box can sit wherever the radio works best, in the same network or at another site behind a VPN.
 
 [![Open your Home Assistant instance and show the add app repository dialog with this repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fnovag%2Fha-fritzbox-usb-bridge)
@@ -22,6 +24,7 @@ The bridge speaks the protocol of the FRITZ!Box feature *USB-Fernanschluss* (USB
 | 6660 Cable | 8.51 | ESP32-C6 Super Mini running OpenThread RCP firmware (USB-Serial/JTAG, CDC-ACM), reached over WireGuard | In use with the OpenThread Border Router app since December 2026. Survives FRITZ!Box restarts with `restart_app` |
 | 6660 Cable | 8.51 | nRF52840 Super Mini running OpenThread RCP firmware (USB, CDC-ACM) | Tested with default settings: the radio answers Spinel requests and scans all 16 channels, also after a reconnect. Not yet used with the OpenThread Border Router app |
 | 7530 | 8.25 | Aeotec Z-Stick 7 (Z-Wave 700 series, CP2102N), same LAN as Home Assistant | In use with the Z-Wave JS app since December 2026. An existing Z-Wave network moved over with all its devices |
+| 7530 | 8.25 | ESP32-C6 Super Mini running OpenThread RCP firmware, a second Thread radio | Tested in December 2026 with the Extra Thread Border Routers app, on the same box as the Z-Wave stick: joins the Thread network of the radio on the 6660 as a router |
 
 Other combinations will probably work, but nobody has checked them yet. That includes every Zigbee stick: the bridge recognizes their protocols (EZSP, Z-Stack, deCONZ), and the setup follows the ZHA and Zigbee2MQTT documentation, but it has not run with a real one. It also includes every device with an FTDI or CH340/CH341 chip: those drivers follow the Linux kernel's and pass tests against a simulated chip, but have not met a real one yet. Reports are welcome, whether it worked or not.
 
@@ -32,6 +35,8 @@ Other combinations will probably work, but nobody has checked them yet. That inc
 3. On the FRITZ!Box, enable USB-Fernanschluss and create a user for the app, as the app's *Documentation* tab describes.
 4. Start the app and choose *Open Web UI*. Under *Add a device*, the bridge lists the USB devices the FRITZ!Box offers. Pick yours and the app that will use it.
 5. The page tells you what to enter in that app, for example the socket address for Z-Wave JS.
+
+For a second Thread radio, also install **Extra Thread Border Routers** and choose it as the app in step 4. There is nothing to enter afterwards.
 
 The app runs on 64-bit Home Assistant OS and Supervised installations (aarch64, amd64). With Home Assistant Container, or for services outside Home Assistant, run the bridge in Docker, with the same web UI: see [docs/docker.md](docs/docker.md).
 
@@ -63,7 +68,7 @@ The app runs on 64-bit Home Assistant OS and Supervised installations (aarch64, 
   - Create a separate user just for this app, and turn off its internet access.
   - Home Assistant stores the password in plain text in its configuration and in backups.
   - Turn on the FRITZ!Box two-factor authentication. Security-sensitive changes then need a second confirmation, such as a button press on the box or a code from an authenticator app. USB-Fernanschluss needs no confirmation, so the bridge keeps working, including its off/on recovery. Someone who learns the password can then do much less with it.
-- **The app has the Supervisor role *manager*.** It uses that role only to read the state of the app named in `restart_app` and to start it again. Home Assistant therefore shows a lower security rating for this app.
+- **The app has the Supervisor role *manager*.** It uses that role only to read the state of the app named in `restart_app` and to start it again, and for the Extra Thread Border Routers app to change its list of radios and restart it. Home Assistant therefore shows a lower security rating for this app.
 - **USB-Fernanschluss traffic between the box and the bridge is not encrypted.** Anyone on the path can read and inject USB traffic. Across sites, run it through a VPN.
 - **The bridge's TCP ports have no authentication.** Listen on `127.0.0.1`, or on the internal app network `172.30.32.1`, never on `0.0.0.0`. The web UI picks one of these two for you.
 - **Inside Home Assistant, the web UI is reachable only through Home Assistant.** It accepts connections only from Home Assistant's ingress proxy, which lets in only Home Assistant administrators. It never shows stored passwords.
@@ -107,6 +112,8 @@ The `aura_bridge/` folder also has small tools:
 ```sh
 python3 -m unittest discover -s tests -v
 ```
+
+The tests cover both apps. `extra_otbr/` has no tests that run otbr-agent; those need Home Assistant OS and a radio.
 
 To try the web UI outside Home Assistant, start the simulated FRITZ!Box and the bridge in standalone mode. On `127.0.0.1` the web UI needs no password, and the bridge creates the options file:
 
