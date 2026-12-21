@@ -327,7 +327,8 @@ function deviceCard(d) {
 
   // Setup help: open by itself while the device waits for its app, unless the user closed it.
   // A click is recorded rather than "toggle", which also fires for the automatic opening.
-  const summary = h("summary", {}, word("How to connect the app", "How to connect the service"));
+  const summary = h("summary", {}, d.app_name ? `How to connect ${d.app_name}`
+    : word("How to connect the app", "How to connect the service"));
   const how = h("details", {}, summary, h("div", { class: "hint small" }, hintNodes(d.hint)));
   how.open = d.name in state.open ? state.open[d.name] : Boolean(d.ready && !d.client);
   summary.addEventListener("click", () => { state.open[d.name] = !how.open; });

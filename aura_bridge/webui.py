@@ -47,28 +47,36 @@ REALM = 'Basic realm="FRITZ!Box USB Bridge", charset="UTF-8"'
 
 # Apps the bridge knows how to set up; any other app, ZHA and software outside Home Assistant get GENERIC.
 # OpenThread Border Router and Z-Wave JS are tested; Zigbee2MQTT follows its documentation.
+# Hints: one paragraph per line; `code`, and a line that is only `code` becomes a block with a Copy button.
+# Option names as the app's Configuration tab shows them.
+ADAPTER = ("Set adapter to your stick's type: `ember` (Silicon Labs), `zstack` (Texas Instruments) or "
+           "`deconz` (ConBee).")
 Z2M = {"label": "Zigbee2MQTT", "name": "zigbee", "host": "172.30.32.1", "address": "tcp://{listen}",
-       "hint": "In the Zigbee2MQTT app's configuration, under serial, set port to tcp://{listen} and adapter to "
-               "your stick's type: ember (Silicon Labs), zstack (Texas Instruments) or deconz (ConBee)."}
+       "hint": "Open the Zigbee2MQTT app, go to its Configuration tab, and under serial set port to:\n"
+               "`tcp://{listen}`\n" + ADAPTER}
 PRESETS = {
     "core_openthread_border_router": {
         "label": "OpenThread Border Router", "name": "thread", "host": "127.0.0.1", "baud": 460800,
         "address": "{listen}",
-        "hint": "In the OpenThread Border Router app, set network_device to {listen}. If the app also asks "
-                "for a device, pick any: network_device takes precedence."},
+        "hint": "Open the OpenThread Border Router app, go to its Configuration tab, and enter this as "
+                "Network Device:\n"
+                "`{listen}`\n"
+                "The app also requires a Device. Pick any one: Network Device takes precedence."},
     "core_zwave_js": {
         "label": "Z-Wave JS", "name": "zwave", "host": "172.30.32.1", "baud": 115200, "address": "tcp://{listen}",
-        "hint": "In the Z-Wave JS app, leave device empty and set socket to tcp://{listen}."},
+        "hint": "Open the Z-Wave JS app, go to its Configuration tab, leave Device empty, and enter this "
+                "as Socket:\n"
+                "`tcp://{listen}`"},
     "45df7312_zigbee2mqtt": Z2M,
     "45df7312_zigbee2mqtt_edge": Z2M | {"label": "Zigbee2MQTT Edge"},
 }
 GENERIC = {"host": "172.30.32.1", "address": "socket://{listen}",
            "hint": "For ZHA: add the Zigbee Home Automation integration, choose to enter the serial port "
-                   "manually, pick your stick's radio type, and enter socket://{listen} as the serial device path.\n"
-                   "Other software takes socket://{listen} or tcp://{listen}, depending on the software."}
+                   "manually, pick your stick's radio type, and enter this as the serial device path:\n"
+                   "`socket://{listen}`\n"
+                   "Other software takes `socket://{listen}` or `tcp://{listen}`, depending on the software."}
 # Standalone (no Supervisor): the services themselves. Saved as "service", which only tells this page
 # what to show; restarting a service (restart_app) needs the Supervisor.
-# Hints: one paragraph per line; `code`, and a line that is only `code` becomes a block with a Copy button.
 SERVICES = {
     "openthread_border_router": {
         "label": "OpenThread Border Router", "name": "thread", "baud": 460800, "address": "{listen}",
@@ -78,11 +86,12 @@ SERVICES = {
                 "`spinel+hdlc+uart:///tmp/ttyOTBR?uart-baudrate=460800`"},
     "zwave_js": {
         "label": "Z-Wave JS UI", "name": "zwave", "baud": 115200, "address": "tcp://{listen}",
-        "hint": "In Z-Wave JS UI, under Settings → Z-Wave, set the serial port to tcp://{listen}."},
+        "hint": "In Z-Wave JS UI, under Settings → Z-Wave, set the serial port to:\n"
+                "`tcp://{listen}`"},
     "zigbee2mqtt": {
         "label": "Zigbee2MQTT", "name": "zigbee", "address": "tcp://{listen}",
-        "hint": "In Zigbee2MQTT's configuration.yaml, under serial, set port to tcp://{listen} and adapter to "
-                "your stick's type: ember (Silicon Labs), zstack (Texas Instruments) or deconz (ConBee)."},
+        "hint": "In Zigbee2MQTT's configuration.yaml, under serial, set port to:\n"
+                "`tcp://{listen}`\n" + ADAPTER},
 }
 
 # Telling devices apart by the names the box reports, for the app the wizard suggests.
@@ -336,7 +345,7 @@ class WebUI:
         for d in devices:
             used_by = d.get("restart_app") or d.get("service") or ""
             d["app_name"] = names.get(used_by, used_by)
-            d["hint"] = hint_for(d)
+            d["hint"] = self.hint(d)
             d["address"] = hint_for(d, "address")
         boxes = []
         for d in self.mgr.devices:
@@ -430,9 +439,25 @@ class WebUI:
                 raise HttpError(400, "depth must be a number from 1 to 256") from None
         return d
 
+    def hint(self, d):
+        """hint_for(d), plus a note when another device is set up for the same app: the apps the bridge
+        knows use one device at a time. Standalone, a service can run once per device: no note."""
+        text = hint_for(d)
+        preset = PRESETS.get(d.get("restart_app") or "")
+        if self.standalone or not preset:
+            return text
+        others = [f"{o['name']} ({hint_for(o, 'address')})" for o in self.mgr.devices
+                  if o.get("restart_app") == d["restart_app"] and o.get("name") != d.get("name")]
+        if not others:
+            return text
+        listed = " and ".join([", ".join(others[:-1]), others[-1]] if len(others) > 1 else others)
+        return (f"{text}\n{preset['label']} uses one device at a time, and {listed} "
+                f"{'is' if len(others) == 1 else 'are'} set up for it too. The app uses the one whose address "
+                "you enter.")
+
     async def api_preview(self, body):
         d = self.build(body)
-        return {"device": d, "hint": hint_for(d), "has_login": self.mgr.login_for(d["box"]) is not None}
+        return {"device": d, "hint": self.hint(d), "has_login": self.mgr.login_for(d["box"]) is not None}
 
     async def api_add(self, body):
         d = self.build(body)
@@ -459,7 +484,7 @@ class WebUI:
             raise HttpError(400, f"Could not save the configuration: {e}") from None
         log.info("device %s added from the web UI", d["name"])
         shown = {k: v for k, v in d.items() if k != "password"}
-        return {"device": shown, "hint": hint_for(d)}
+        return {"device": shown, "hint": self.hint(d)}
 
     async def api_remove(self, body):
         name = body.get("name") or ""

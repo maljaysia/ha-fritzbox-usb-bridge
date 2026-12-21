@@ -51,7 +51,7 @@ The FRITZ!Box offers a device only while it is plugged in. You can configure the
 The device list shows the state of each device:
 
 - *Working*: the device is connected and an app uses it.
-- *Waiting for the app*: the device is connected, but no app uses it yet. *How to connect the app* then opens by itself.
+- *Waiting for the app*: the device is connected, but no app uses it yet. *How to connect …* then opens by itself.
 - *Waiting for the device*, with the reason: for example, it is not plugged in, or another computer holds it.
 
 Each device also shows the address to enter in its app, with a *Copy* button, and how long it has been connected. *Remove* stops serving a device and deletes its entry.
@@ -106,7 +106,7 @@ devices:
 verbose: false
 ```
 
-In the OpenThread Border Router app, set `network_device` to `127.0.0.1:6638`. Some versions of that app also require a `device`. Any serial device from its list works as a placeholder, because `network_device` takes precedence.
+In the OpenThread Border Router app's Configuration tab, enter `127.0.0.1:6638` as *Network Device* (`network_device`). The app also requires a *Device*. Any serial device from its list works as a placeholder, because *Network Device* takes precedence. The app uses one radio at a time.
 
 ### Example: Z-Wave stick
 
@@ -124,7 +124,7 @@ devices:
 verbose: false
 ```
 
-In the Z-Wave JS app, leave `device` empty and set `socket` to `tcp://172.30.32.1:6639`.
+In the Z-Wave JS app's Configuration tab, leave *Device* empty and enter `tcp://172.30.32.1:6639` as *Socket* (`socket`).
 
 Some sticks have their radio chip directly on USB, with no separate USB serial chip. On those sticks, a controller soft reset makes the stick reconnect to USB, and the stream is interrupted. If you see that, set the Z-Wave JS app's `soft_reset` to `Disabled`. Sticks with a CP210x are not affected.
 

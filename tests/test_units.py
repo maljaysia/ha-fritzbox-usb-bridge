@@ -474,6 +474,24 @@ class WebDefaults(unittest.TestCase):
         t = ui.build({"box": "fritz.box", "vidpid": "303a:1001", "app": "core_openthread_border_router"})
         self.assertEqual((t["name"], t["listen"]), ("thread-2", "127.0.0.1:6640"))
 
+    def test_hints(self):
+        # The address on a line of its own (a block with a Copy button); option names as the app shows them.
+        t = {"name": "thread", "listen": "127.0.0.1:6638", "restart_app": "core_openthread_border_router"}
+        self.assertIn("as Network Device:\n`127.0.0.1:6638`\n", webui.hint_for(t))
+        z = {"name": "zwave", "listen": "172.30.32.1:6639", "restart_app": "core_zwave_js"}
+        self.assertTrue(webui.hint_for(z).endswith("as Socket:\n`tcp://172.30.32.1:6639`"))
+        # A second device for an app that takes one: the card says which one the app uses.
+        t2 = dict(t, name="thread-2", listen="127.0.0.1:6640")
+        ui = self.ui(devices=[t, z, t2])
+        self.assertTrue(ui.hint(t2).endswith(
+            "\nOpenThread Border Router uses one device at a time, and thread (127.0.0.1:6638) is set up for it "
+            "too. The app uses the one whose address you enter."))
+        self.assertIn("thread-2 (127.0.0.1:6640) is set up", ui.hint(t))
+        self.assertEqual(ui.hint(z), webui.hint_for(z))
+        t3 = dict(t, name="thread-3", listen="127.0.0.1:6641")
+        self.assertIn("thread (127.0.0.1:6638) and thread-2 (127.0.0.1:6640) are set up",
+                      self.ui(devices=[t, t2, t3]).hint(t3))
+
     def test_other_program(self):
         d = self.ui().build({"box": "fritz.box", "vidpid": "1a86:7523", "product": "QinHeng USB Serial"})
         self.assertEqual((d["name"], d["listen"]), ("qinheng-usb-serial", "172.30.32.1:6638"))
