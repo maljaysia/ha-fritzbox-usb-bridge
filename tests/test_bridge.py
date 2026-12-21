@@ -6,6 +6,7 @@ which works on Linux only). Tests skip themselves if those ports can't be bound.
 """
 import argparse
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -309,18 +310,23 @@ class BridgeEndToEnd(unittest.TestCase):
         self.assertEqual(k.starts, 0)                            # reset when the app connected
 
 
-async def http(port, method, path, body=None, ctype="application/json"):
-    """One request to the web UI; returns (status, parsed JSON or raw bytes)."""
+async def http(port, method, path, body=None, ctype="application/json", host=None, auth=None, head_out=None):
+    """One request to the web UI; returns (status, parsed JSON or raw bytes). auth: "user:password" for
+    HTTP Basic. head_out: a list that gets the response head."""
     r, w = await asyncio.open_connection("127.0.0.1", port)
     data = b"" if body is None else json.dumps(body).encode()
-    head = f"{method} {path} HTTP/1.1\r\nHost: test\r\nContent-Length: {len(data)}\r\n"
+    head = f"{method} {path} HTTP/1.1\r\nHost: {host or f'127.0.0.1:{port}'}\r\nContent-Length: {len(data)}\r\n"
     if body is not None:
         head += f"Content-Type: {ctype}\r\n"
+    if auth is not None:
+        head += f"Authorization: Basic {base64.b64encode(auth.encode()).decode()}\r\n"
     w.write(head.encode() + b"\r\n" + data)
     await w.drain()
     raw = await asyncio.wait_for(r.read(), 10)
     w.close()
     head, _, payload = raw.partition(b"\r\n\r\n")
+    if head_out is not None:
+        head_out.append(head.decode())
     status = int(head.split()[1])
     return status, (json.loads(payload) if b"application/json" in head else payload)
 
@@ -337,7 +343,7 @@ class WebUIEndToEnd(unittest.TestCase):
     def test_add_use_and_remove_a_device(self):
         events, saved = [], []
         F.ev = lambda **kw: events.append(kw)
-        app = "core_openthread_border_router"
+        app = "openthread_border_router"   # standalone (no Supervisor): services, not apps
 
         async def main():
             box = F.Box(argparse.Namespace(ip="127.0.0.1", profile="esp32c6", stall_req=None))
@@ -358,14 +364,15 @@ class WebUIEndToEnd(unittest.TestCase):
                 self.assertEqual(st, 200, scan)
                 dev = scan["devices"][0]
                 self.assertEqual((dev["vidpid"], dev["manufacturer"], dev["configured"]), ("303a:1001", "Espressif", None))
-                self.assertEqual(dev["guess"], app)   # outside Home Assistant, every preset counts as installed
+                self.assertEqual(dev["guess"], app)
                 self.assertFalse(scan["has_login"])
 
                 pick = {"box": "127.0.0.1", "vidpid": dev["vidpid"], "serial": dev["serial"],
                         "product": "Espressif USB JTAG/serial debug unit", "app": app}
                 st, pv = await http(web.port, "POST", "/api/preview", pick)
                 self.assertEqual((pv["device"]["name"], pv["device"]["listen"]), ("thread", "127.0.0.1:6638"))
-                self.assertIn("network_device", pv["hint"])
+                self.assertIn("socat -d tcp:127.0.0.1:6638", pv["hint"])
+                self.assertEqual((await http(web.port, "POST", "/api/preview", dict(pick, app="core_zwave_js")))[0], 400)
 
                 st, err = await http(web.port, "POST", "/api/add", pick)
                 self.assertEqual(st, 400)
@@ -377,7 +384,8 @@ class WebUIEndToEnd(unittest.TestCase):
                 self.assertEqual(st, 200, added)
                 self.assertNotIn("password", added["device"])
                 self.assertEqual(saved[-1]["devices"][0]["password"], "pw")
-                self.assertEqual(saved[-1]["devices"][0]["restart_app"], app)
+                self.assertEqual(saved[-1]["devices"][0]["service"], app)
+                self.assertNotIn("restart_app", saved[-1]["devices"][0])
 
                 bridge = mgr.running["thread"][0]
                 await until(lambda: bridge.ready, 10, "session")
@@ -389,6 +397,8 @@ class WebUIEndToEnd(unittest.TestCase):
                 st, state = await http(web.port, "GET", "/api/state")
                 self.assertNotIn('"pw"', json.dumps(state))
                 self.assertEqual((state["devices"][0]["name"], state["devices"][0]["ready"]), ("thread", True))
+                self.assertEqual(state["devices"][0]["app_name"], "OpenThread Border Router")
+                self.assertTrue(state["standalone"])
                 self.assertEqual(state["boxes"], ["127.0.0.1"])
                 st, scan = await http(web.port, "POST", "/api/scan", {"box": "127.0.0.1"})
                 self.assertEqual(scan["devices"][0]["configured"], "thread")
@@ -405,6 +415,34 @@ class WebUIEndToEnd(unittest.TestCase):
 
         asyncio.run(main())
         self.assertEqual(len([e for e in events if e.get("action") == "DisconnectDevice"]), 1)
+
+    def test_password_and_host_check(self):
+        async def main():
+            mgr = run.Manager({"devices": [], "verbose": False}, save=lambda o: None)
+            web = webui.WebUI(mgr, "127.0.0.1", free_port(), password="sesame")
+            open_ = webui.WebUI(mgr, "127.0.0.1", free_port())
+            await web.start()
+            await open_.start()
+            try:
+                head = []
+                self.assertEqual((await http(web.port, "GET", "/", head_out=head))[0], 401)
+                self.assertIn('WWW-Authenticate: Basic realm="FRITZ!Box USB Bridge"', head[0])
+                self.assertEqual((await http(web.port, "GET", "/api/state", auth="admin:wrong"))[0], 401)
+                self.assertEqual((await http(web.port, "GET", "/api/state", auth="sesame"))[0], 401)  # no colon
+                st, state = await http(web.port, "GET", "/api/state", auth="anyone:sesame", host="nas:8099")
+                self.assertEqual(st, 200)
+                self.assertTrue(state["standalone"])
+                # Without a password: only requests addressed to the loopback address.
+                self.assertEqual((await http(open_.port, "GET", "/api/state"))[0], 200)
+                self.assertEqual((await http(open_.port, "GET", "/api/state", host="localhost"))[0], 200)
+                st, err = await http(open_.port, "GET", "/api/state", host="rebound.example:80")
+                self.assertEqual(st, 403)
+                self.assertIn("WEB_PASSWORD", err["error"])
+            finally:
+                web.close()
+                open_.close()
+
+        asyncio.run(main())
 
     def test_only_the_ingress_proxy_gets_an_answer(self):
         async def main():

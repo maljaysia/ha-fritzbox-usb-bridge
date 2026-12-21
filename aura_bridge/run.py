@@ -8,12 +8,16 @@ its device cleanly (abort endpoints, DisconnectDevice) within the app's stop tim
 Devices added or removed in the web UI are saved to the app's options through the Supervisor, and
 started or stopped right away; the other devices keep running.
 
-usage: run.py [OPTIONS_JSON] [--web HOST:PORT]
+usage: run.py [OPTIONS_JSON] [--web HOST:PORT] [--listen-host ADDRESS]
   Inside Home Assistant: no arguments (options from /data/options.json, web UI on the ingress port).
-  For development: --web serves the UI on HOST:PORT without access control and saves to OPTIONS_JSON.
+  Standalone, e.g. in Docker: --web (or WEB) serves the web UI on HOST:PORT and saves to OPTIONS_JSON,
+  which is created if missing. Anywhere but on 127.0.0.1 the web UI needs a password in WEB_PASSWORD.
+  New devices are served on --listen-host (or LISTEN_HOST, default 127.0.0.1) unless the user enters
+  an address. restart_app needs the Supervisor and isn't available.
 """
 import argparse
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -57,6 +61,8 @@ def check_device(d, others):
         return "listen: expected an address and a port, for example 172.30.32.1:6639"
     if d.get("restart_app") and not SLUG.match(d["restart_app"]):
         return "restart_app must be an app slug such as core_openthread_border_router or core_zwave_js"
+    if d.get("service") and d["service"] not in webui.SERVICES:
+        return f"service must be one of {', '.join(webui.SERVICES)}"
     for o in others:
         if o.get("name") == d["name"]:
             return f"there is already a device named {d['name']}"
@@ -108,7 +114,7 @@ class Manager:
             else:
                 self.start(d)
         if not self.devices:
-            log.info("no devices configured yet: open the app's web UI to add one")
+            log.info("no devices configured yet: add one in the web UI")
 
     async def stop_all(self):
         await asyncio.gather(*(self.stop(n) for n in list(self.running)))
@@ -143,7 +149,7 @@ class Manager:
     def status(self):
         out = []
         for d in self.devices:
-            s = {k: d.get(k) for k in ("name", "box", "vidpid", "serial", "listen", "restart_app")}
+            s = {k: d.get(k) for k in ("name", "box", "vidpid", "serial", "listen", "restart_app", "service")}
             bridge = self.running.get(d.get("name"), (None, None))[0]
             s.update(bridge.status() if bridge else {"error": self.errors.get(d.get("name"), "not running")})
             out.append(s)
@@ -159,19 +165,59 @@ def save_to_file(path):
     return save
 
 
-async def amain(options, path, web_addr):
-    supervised = bool(os.environ.get("SUPERVISOR_SOCKET") or os.environ.get("SUPERVISOR_TOKEN"))
+def is_supervised():
+    return bool(os.environ.get("SUPERVISOR_SOCKET") or os.environ.get("SUPERVISOR_TOKEN"))
+
+
+def is_loopback(host):
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def web_problem(addr, password, supervised):
+    """Why the web UI can't be served on addr ("HOST:PORT"), or None."""
+    host, _, port = addr.rpartition(":")
+    if not host or not port.isdigit() or not 0 < int(port) < 65536:
+        return f"the web UI address must be an address and a port, for example 0.0.0.0:8099, not {addr!r}"
+    if not supervised and not password and not is_loopback(host):
+        return (f"the web UI on {addr} would be open to everyone on the network: set a password in "
+                "WEB_PASSWORD, or serve it on 127.0.0.1 only")
+    return None
+
+
+def load_options(path, create):
+    """The options; with create, a missing file is created with no devices."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        if not create:
+            raise
+    options = {"devices": [], "verbose": False}
+    save_to_file(path)(options)
+    return options
+
+
+async def amain(options, path, web_addr, password=None, listen_host="127.0.0.1"):
+    supervised = is_supervised()
     if supervised:
         mgr = Manager(options, save=supervisor_api.set_self_options)
     else:
         mgr = Manager(options, save=save_to_file(path) if web_addr else None)
+        log.info("standalone, without Home Assistant's Supervisor: restart_app is not available")
     mgr.start_all()
 
     web = None
     try:
         if web_addr:
             host, port = web_addr.rsplit(":", 1)
-            web = webui.WebUI(mgr, host, int(port), allowed=None, api=supervisor_api if supervised else None)
+            web = webui.WebUI(mgr, host.strip("[]"), int(port), allowed=None,
+                              api=supervisor_api if supervised else None, password=password,
+                              listen_host=listen_host)
         elif supervised:
             info = await B.blocking(supervisor_api.self_info)
             web = webui.WebUI(mgr, info.get("ip_address") or "172.30.32.1", int(info["ingress_port"]),
@@ -194,16 +240,30 @@ async def amain(options, path, web_addr):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="FRITZ!Box USB Bridge")
     ap.add_argument("options", nargs="?", default="/data/options.json")
-    ap.add_argument("--web", default="", metavar="HOST:PORT")
+    ap.add_argument("--web", default=os.environ.get("WEB", ""), metavar="HOST:PORT",
+                    help="serve the web UI here (default: $WEB; inside Home Assistant: the ingress port)")
+    ap.add_argument("--listen-host", default=os.environ.get("LISTEN_HOST") or "127.0.0.1", metavar="ADDRESS",
+                    help="standalone: serve new devices on this address (default: $LISTEN_HOST or 127.0.0.1)")
     a = ap.parse_args()
-    with open(a.options, encoding="utf-8") as f:
-        options = json.load(f)
+    supervised = is_supervised()
+    password = os.environ.get("WEB_PASSWORD") or None
+    if a.web:
+        problem = web_problem(a.web, password, supervised)
+        if problem:
+            sys.exit(f"aura-bridge: {problem}")
+    try:
+        options = load_options(a.options, create=bool(a.web) and not supervised)
+    except FileNotFoundError:
+        sys.exit(f"aura-bridge: {a.options} not found. To set up devices in the web UI, set WEB, for "
+                 "example WEB=0.0.0.0:8099 together with WEB_PASSWORD.")
+    except (OSError, ValueError) as e:
+        sys.exit(f"aura-bridge: cannot read or create {a.options}: {e}")
     logging.basicConfig(level=logging.DEBUG if options.get("verbose") else logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     log.info("aura-bridge starting (pid %d)", os.getpid())
-    asyncio.run(amain(options, a.options, a.web))
+    asyncio.run(amain(options, a.options, a.web, password=password, listen_host=a.listen_host))
 
 
 if __name__ == "__main__":

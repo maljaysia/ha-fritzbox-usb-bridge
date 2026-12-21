@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The bridge also runs without Home Assistant's Supervisor, for example in Docker next to Home Assistant Container or on a NAS, with the same web UI. There, the web UI asks for a password (`WEB_PASSWORD`). It offers services instead of apps (OpenThread Border Router, Z-Wave JS UI, Zigbee2MQTT) and shows how to connect each one. See [docs/docker.md](https://github.com/novag/ha-fritzbox-usb-bridge/blob/main/docs/docker.md).
+- Setup hints in the web UI show commands as separate blocks with a *Copy* button.
+- Inside Home Assistant, the app works as before.
+
 ## 1.0.0
 
 First release.

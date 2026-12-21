@@ -38,6 +38,13 @@
   .chip.err { background: var(--err-bg); color: var(--err); }
   .chip.idle { background: var(--idle-bg); color: var(--muted); }
   .hint { background: var(--code-bg); border-radius: 8px; padding: 8px 12px; margin-top: 10px; }
+  .hint p { margin: 0 0 6px; }
+  .hint p:last-child, .hint .codeblock:last-child { margin-bottom: 0; }
+  .codeblock { display: flex; align-items: flex-start; gap: 8px; margin: 0 0 8px; padding: 6px 8px;
+               background: var(--card); border: 1px solid var(--line); border-radius: 6px; }
+  .codeblock code { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .codeblock button.small { margin-left: 0; flex: none; }
+  .banner .hint { margin-top: 6px; }
   code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
   button { font: inherit; border-radius: 8px; padding: 7px 16px; cursor: pointer; border: 1px solid var(--line);
            background: var(--card); color: var(--text); }
@@ -86,7 +93,7 @@
 <body>
 <main>
   <h1>FRITZ!Box USB Bridge</h1>
-  <p class="sub">USB devices plugged into your FRITZ!Box, served to Home Assistant apps.</p>
+  <p class="sub" id="sub">USB devices plugged into your FRITZ!Box, served to Home Assistant apps.</p>
 
   <div id="msg"></div>
 
@@ -120,7 +127,7 @@
     </div>
 
     <div class="card" id="step-app" hidden>
-      <div class="title"><span class="step-n">3</span>Which app uses it?</div>
+      <div class="title"><span class="step-n">3</span><span id="step-app-title">Which app uses it?</span></div>
       <div class="field" style="margin-top:12px">
         <select id="app"></select>
       </div>
@@ -129,7 +136,7 @@
       <div id="login" hidden>
         <div class="title" style="margin:16px 0 4px">FRITZ!Box login</div>
         <p class="muted small" style="margin-top:0">A FRITZ!Box user with the right <i>FRITZ!Box Einstellungen</i>,
-          ideally one just for this app, without internet access. With the FRITZ!Box two-factor authentication
+          ideally one just for this bridge, without internet access. With the FRITZ!Box two-factor authentication
           switched on, this login can't change security-sensitive settings.</p>
         <div class="grid">
           <label class="field"><span>Username</span><input type="text" id="username" autocomplete="off"></label>
@@ -167,6 +174,11 @@ const $ = (id) => document.getElementById(id);
 // open: which devices' "How to connect" sections the user opened or closed (kept across refreshes).
 const state = { data: null, box: null, scan: null, pick: null, busy: false, open: {} };
 
+// Inside Home Assistant devices go to apps; standalone (e.g. in Docker) to services.
+function word(inHa, standalone) {
+  return state.data && state.data.standalone ? standalone : inHa;
+}
+
 function h(tag, attrs, ...kids) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
@@ -182,7 +194,11 @@ function h(tag, attrs, ...kids) {
 async function api(path, body) {
   const opts = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" },
                                            body: JSON.stringify(body) };
-  const r = await fetch(path, opts);
+  // Relative to the page, but without a user:password@ from its address, which fetch() refuses;
+  // the browser still sends the login it remembers for this page.
+  const url = new URL(path, location.href);
+  url.username = url.password = "";
+  const r = await fetch(url, opts);
   let data = {};
   try { data = await r.json(); } catch (e) { /* not JSON */ }
   if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
@@ -198,10 +214,22 @@ function message(kind, text, where = "msg") {
   banner.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 
-// Turn "… tcp://172.30.32.1:6639." into text with the address in <code>.
+// Text with code in it: what it puts in `backticks`, and addresses such as tcp://172.30.32.1:6639.
 function withCode(text) {
-  const parts = text.split(/((?:tcp:\/\/|socket:\/\/)?\d+\.\d+\.\d+\.\d+:\d+)/);
-  return parts.map((p, i) => (i % 2 ? h("code", {}, p) : p));
+  return text.split(/`([^`]*)`/).flatMap((p, i) => (i % 2 ? [h("code", {}, p)]
+    : p.split(/((?:tcp:\/\/|socket:\/\/)?\d+\.\d+\.\d+\.\d+:\d+)/).map((q, j) => (j % 2 ? h("code", {}, q) : q))));
+}
+
+// A hint from the server: one paragraph per line. A line that is only `code` (a command, say)
+// becomes a block of its own with a Copy button.
+function hintNodes(text, lead) {
+  return text.split("\n").map((line, i) => {
+    const m = /^`([^`]*)`$/.exec(line.trim());
+    if (!m) return h("p", {}, i === 0 && lead ? lead : null, withCode(line));
+    const btn = h("button", { class: "small", title: "Copy" }, "Copy");
+    btn.addEventListener("click", () => copy(m[1], btn));
+    return h("div", { class: "codeblock" }, h("code", {}, m[1]), btn);
+  });
 }
 
 function product(d) {
@@ -211,7 +239,7 @@ function product(d) {
 function statusChip(d) {
   if (d.error) return h("span", { class: "chip err" }, "Not running");
   if (d.ready && d.client) return h("span", { class: "chip ok" }, "Working");
-  if (d.ready) return h("span", { class: "chip warn" }, "Waiting for the app");
+  if (d.ready) return h("span", { class: "chip warn" }, word("Waiting for the app", "Waiting for the service"));
   if (d.waiting) return h("span", { class: "chip idle" }, "Waiting for the device");
   return h("span", { class: "chip idle" }, "Connecting…");
 }
@@ -228,7 +256,7 @@ function renderDevices() {
   // Rebuild a card only when what it shows changes; otherwise update its live line in place, so the
   // refresh every few seconds doesn't take away focus, a text selection or a click on its way.
   const els = devs.map((d) => {
-    const sig = JSON.stringify([d.name, d.box, d.vidpid, d.serial, d.listen, d.restart_app, d.app_name, d.address,
+    const sig = JSON.stringify([d.name, d.box, d.vidpid, d.serial, d.listen, d.restart_app, d.service, d.app_name, d.address,
                                 d.hint, d.offered && product(d.offered), d.error, d.ready, d.client, d.waiting]);
     let c = cards.get(d.name);
     if (c && c.sig === sig) {
@@ -290,15 +318,17 @@ function deviceCard(d) {
   const app = d.restart_app
     ? [h("a", { href: `/config/app/${encodeURIComponent(d.restart_app)}/info`, target: "_top" }, d.app_name || d.restart_app),
        h("span", { class: "muted" }, " · started again if it crashes while the device is away")]
-    : [h("span", { class: "muted" }, "Home Assistant itself (ZHA), or a program outside it")];
+    : d.service
+      ? [d.app_name || d.service]
+      : [h("span", { class: "muted" }, word("Home Assistant itself (ZHA), or a program outside it", "ZHA, or another service"))];
   const copyBtn = h("button", { class: "small", title: "Copy the address" }, "Copy");
   copyBtn.addEventListener("click", () => copy(d.address, copyBtn));
   const usb = [`USB ${d.vidpid}`, d.serial ? `serial ${d.serial}` : null, `on FRITZ!Box ${d.box}`];
 
   // Setup help: open by itself while the device waits for its app, unless the user closed it.
   // A click is recorded rather than "toggle", which also fires for the automatic opening.
-  const summary = h("summary", {}, "How to connect the app");
-  const how = h("details", {}, summary, h("div", { class: "hint small" }, withCode(d.hint)));
+  const summary = h("summary", {}, word("How to connect the app", "How to connect the service"));
+  const how = h("details", {}, summary, h("div", { class: "hint small" }, hintNodes(d.hint)));
   how.open = d.name in state.open ? state.open[d.name] : Boolean(d.ready && !d.client);
   summary.addEventListener("click", () => { state.open[d.name] = !how.open; });
 
@@ -311,7 +341,7 @@ function deviceCard(d) {
       statusChip(d)),
     problem ? h("div", { class: `problem small${d.error ? " err" : ""}` }, problem) : null,
     h("dl", { class: "kv" },
-      h("dt", {}, "App"), h("dd", {}, app),
+      h("dt", {}, word("App", "Service")), h("dd", {}, app),
       h("dt", {}, "Address"), h("dd", {}, h("code", {}, d.address), copyBtn),
       h("dt", {}, "Device"), h("dd", {}, usb.filter(Boolean).join(" · ")),
       h("dt", {}, "Connection"), conn),
@@ -324,6 +354,10 @@ function deviceCard(d) {
 async function refresh() {
   try {
     state.data = await api("api/state");
+    if (state.data.standalone) {
+      $("sub").textContent = "USB devices plugged into your FRITZ!Box, made available to services on your network.";
+      $("step-app-title").textContent = "Which service uses it?";
+    }
     renderDevices();
   } catch (e) {
     $("devices").replaceChildren(h("div", { class: "card empty" }, `Cannot load the devices: ${e.message}`));
@@ -331,7 +365,7 @@ async function refresh() {
 }
 
 async function removeDevice(name) {
-  if (!confirm(`Remove the device "${name}"? The app that uses it loses its connection.`)) return;
+  if (!confirm(`Remove the device "${name}"? The ${word("app", "service")} that uses it loses its connection.`)) return;
   try {
     await api("api/remove", { name });
     message("ok", `Removed ${name}.`);
@@ -406,7 +440,7 @@ function renderScan() {
     let note, cls = "idle", disabled = false;
     if (d.configured) { note = `already added as ${d.configured}`; disabled = true; }
     else if (d.status === "0") { note = "free"; cls = "ok"; }
-    else if (d.ours) { note = "held by this Home Assistant"; cls = "warn"; }
+    else if (d.ours) { note = word("held by this Home Assistant", "held by this computer"); cls = "warn"; }
     else { note = `in use by ${d.client_ip || "another computer"}; it is taken over`; cls = "warn"; }
     return h("label", { class: "opt" + (disabled ? " disabled" : "") },
       h("input", { type: "radio", name: "dev", value: i, disabled, onchange: () => pickDevice(d) }),
@@ -425,9 +459,9 @@ function pickDevice(d) {
   const rest = apps.filter((a) => !state.data.presets.includes(a.slug));
   const opt = (a) => h("option", { value: a.slug }, a.name);
   sel.replaceChildren(
-    ...(known.length ? [h("optgroup", { label: "Set up automatically" }, known.map(opt))] : []),
-    ...(rest.length ? [h("optgroup", { label: "Other apps" }, rest.map(opt))] : []),
-    h("option", { value: "" }, "Home Assistant itself (ZHA), or a program outside Home Assistant"));
+    ...(known.length ? [h("optgroup", { label: word("Set up automatically", "Known services") }, known.map(opt))] : []),
+    ...(rest.length ? [h("optgroup", { label: word("Other apps", "Other services") }, rest.map(opt))] : []),
+    h("option", { value: "" }, word("Home Assistant itself (ZHA), or a program outside Home Assistant", "ZHA, or another service")));
   // Preselect what the server guessed from the product name and USB vendor; with no guess, the generic setup.
   sel.value = d.guess != null && [...sel.options].some((o) => o.value === d.guess) ? d.guess : "";
   $("login").hidden = state.scan.has_login;
@@ -447,7 +481,7 @@ function formBody() {
 
 async function preview() {
   const app = $("app").value;
-  $("app-note").textContent = app
+  $("app-note").textContent = app && !state.data.standalone
     ? "If this app crashes while the device is away, for example during a FRITZ!Box restart, the bridge starts it again."
     : "";
   try {
@@ -459,7 +493,7 @@ async function preview() {
     $("f-depth").placeholder = "64";
     const hint = $("preview-hint");
     hint.hidden = false;
-    hint.replaceChildren(h("b", {}, "Afterwards: "), ...withCode(p.hint));
+    hint.replaceChildren(...hintNodes(p.hint, h("b", {}, "Afterwards: ")));
     message("", "");
   } catch (e) {
     message("err", e.message, "msg-app");
@@ -480,7 +514,7 @@ async function save() {
     const r = await api("api/add", body);
     $("password").value = "";
     closeWizard();
-    message("ok", [`Added ${r.device.name}. `, ...withCode(r.hint)]);
+    message("ok", [`Added ${r.device.name}.`, h("div", { class: "hint" }, hintNodes(r.hint))]);
     await refresh();
   } catch (e) {
     message("err", e.message, "msg-app");

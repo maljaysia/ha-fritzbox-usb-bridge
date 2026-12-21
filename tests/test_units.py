@@ -416,6 +416,40 @@ class AppOptions(unittest.TestCase):
         self.assertFalse(run.SLUG.match("core zwave") or run.SLUG.match("../x"))
 
 
+class StartUp(unittest.TestCase):
+    """How run.py decides where and how to serve the web UI, and where its options come from."""
+
+    def test_web_address(self):
+        ok = lambda addr, password=None, supervised=False: run.web_problem(addr, password, supervised) is None
+        self.assertTrue(ok("127.0.0.1:8099"))
+        self.assertTrue(ok("localhost:8099"))
+        self.assertTrue(ok("[::1]:8099"))
+        self.assertTrue(ok("0.0.0.0:8099", password="pw"))
+        self.assertTrue(ok("0.0.0.0:8099", supervised=True))    # the ingress port is guarded by Home Assistant
+        self.assertFalse(ok("0.0.0.0:8099"))
+        self.assertFalse(ok("192.168.178.5:8099"))
+        self.assertIn("WEB_PASSWORD", run.web_problem("0.0.0.0:8099", None, False))
+        for bad in ("8099", "0.0.0.0", "0.0.0.0:http", "0.0.0.0:0", "0.0.0.0:70000", ":8099"):
+            self.assertFalse(ok(bad, password="pw"), bad)
+
+    def test_supervised(self):
+        with env(SUPERVISOR_SOCKET=None, SUPERVISOR_TOKEN=None):
+            self.assertFalse(run.is_supervised())
+        with env(SUPERVISOR_SOCKET=None, SUPERVISOR_TOKEN="t"):
+            self.assertTrue(run.is_supervised())
+
+    def test_options_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "options.json")
+            with self.assertRaises(FileNotFoundError):
+                run.load_options(path, create=False)
+            self.assertEqual(run.load_options(path, create=True), {"devices": [], "verbose": False})
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)    # it will hold FRITZ!Box logins
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"devices": [{"name": "thread"}], "verbose": True}, f)
+            self.assertEqual(run.load_options(path, create=True)["devices"], [{"name": "thread"}])
+
+
 class WebDefaults(unittest.TestCase):
     """What the web UI fills in when the user only picks a box, a device and an app."""
 
@@ -498,6 +532,50 @@ class WebDefaults(unittest.TestCase):
         block = schema.split("\n  devices:\n", 1)[1].split("\n  verbose:")[0]
         keys = tuple(re.findall(r"^\s+(?:- )?([a-z_]+):", block, re.M))
         self.assertEqual(webui.FIELDS, keys)
+
+    def test_standalone(self):
+        # Without the Supervisor: services instead of apps, saved as "service", served on listen_host.
+        mgr = type("Mgr", (), {"devices": []})()
+        ui = webui.WebUI(mgr, "0.0.0.0", 8099, port_check=lambda host, port: True)
+        t = ui.build({"box": "fritz.box", "vidpid": "303a:1001", "app": "openthread_border_router"})
+        self.assertEqual(t, {"name": "thread", "box": "fritz.box", "vidpid": "303a:1001",
+                             "listen": "127.0.0.1:6638", "service": "openthread_border_router", "baud": 460800})
+        self.assertEqual(webui.hint_for(t, "address"), "127.0.0.1:6638")
+        self.assertIn("socat -d tcp:127.0.0.1:6638,forever", webui.hint_for(t))
+        ui = webui.WebUI(mgr, "0.0.0.0", 8099, port_check=lambda host, port: True, listen_host="192.168.178.5")
+        z = ui.build({"box": "fritz.box", "vidpid": "10c4:ea60", "app": "zwave_js"})
+        self.assertEqual((z["name"], z["listen"], z["baud"]), ("zwave", "192.168.178.5:6638", 115200))
+        self.assertEqual(webui.hint_for(z, "address"), "tcp://192.168.178.5:6638")
+        g = ui.build({"box": "fritz.box", "vidpid": "1cf1:0030", "product": "ConBee II"})
+        self.assertNotIn("service", g)
+        self.assertEqual(webui.hint_for(g, "address"), "socket://192.168.178.5:6638")
+        for app in ("core_zwave_js", "../x"):
+            with self.assertRaises(webui.HttpError):
+                ui.build({"box": "fritz.box", "vidpid": "10c4:ea60", "app": app})
+        services = set(webui.SERVICES)
+        self.assertEqual(webui.guess_app({"vidpid": "303a:1001", "manufacturer": "Espressif", "name": ""}, services),
+                         "openthread_border_router")
+        self.assertEqual(webui.guess_app({"vidpid": "1cf1:0030", "manufacturer": "", "name": "ConBee II"}, services),
+                         "zigbee2mqtt")
+        self.assertEqual(webui.guess_app({"vidpid": "0658:0200", "manufacturer": "", "name": "Z-Wave"}, services),
+                         "zwave_js")
+        self.assertIsNone(run.check_device(dict(t, username="u", password="p"), []))
+
+    def test_password(self):
+        import base64
+        ui = webui.WebUI(None, "0.0.0.0", 8099, password="se:same")
+        basic = lambda s: {"authorization": "Basic " + base64.b64encode(s.encode()).decode()}
+        self.assertTrue(ui.authorized(basic("admin:se:same")))
+        self.assertTrue(ui.authorized(basic(":se:same")))
+        self.assertTrue(ui.authorized({"authorization": "basic " + basic("x:se:same")["authorization"][6:]}))
+        for h in ({}, basic("admin:wrong"), basic("se:same"), {"authorization": "Bearer se:same"},
+                  {"authorization": "Basic !!!"}):
+            self.assertFalse(ui.authorized(h), h)
+        self.assertTrue(webui.WebUI(None, "127.0.0.1", 8099).authorized({}))
+        for host in ("127.0.0.1:8099", "localhost", "LOCALHOST:1", "[::1]:8099", "127.1.2.3"):
+            self.assertTrue(webui.local_name(host), host)
+        for host in ("", "nas:8099", "127.0.0.1.example", "192.168.178.5:8099", "[fe80::1]:8099"):
+            self.assertFalse(webui.local_name(host), host)
 
     def test_readable_errors(self):
         import socket

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Web UI (Home Assistant ingress): see the devices, add one from the list a FRITZ!Box offers, remove one.
+"""Web UI: see the devices, add one from the list a FRITZ!Box offers, remove one.
 
 A small HTTP/1.1 server on asyncio streams, so the app needs no extra packages. Inside Home Assistant it
 listens on the app's ingress port and accepts only the Supervisor's ingress proxy, which has already
-checked that the user is a Home Assistant administrator. JSON API, all relative to the page:
+checked that the user is a Home Assistant administrator. Standalone (no Supervisor, e.g. in Docker), it
+offers the services themselves instead of apps, and asks for a password (HTTP Basic) if one is set.
+JSON API, all relative to the page:
 
   GET  api/state            configured devices with live status, known boxes, installed apps
   POST api/scan             {box}: the USB devices this box offers
@@ -15,7 +17,9 @@ checked that the user is a Home Assistant administrator. JSON API, all relative 
 POST bodies must be application/json: a cross-site form can't send that without a CORS preflight.
 """
 import asyncio
+import base64
 import errno
+import hmac
 import json
 import logging
 import os
@@ -36,10 +40,12 @@ FIRST_PORT = 6638
 # Saved entries keep the order of the schema in config.yaml, as the Configuration tab shows them.
 FIELDS = ("name", "box", "vidpid", "listen", "restart_app", "serial", "username", "password",
           "driver", "baud", "lines", "framing", "depth")
-REASONS = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed",
-           413: "Payload Too Large", 415: "Unsupported Media Type", 500: "Internal Server Error"}
+REASONS = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found",
+           405: "Method Not Allowed", 413: "Payload Too Large", 415: "Unsupported Media Type",
+           500: "Internal Server Error"}
+REALM = 'Basic realm="FRITZ!Box USB Bridge", charset="UTF-8"'
 
-# Apps the bridge knows how to set up; any other app, ZHA and programs outside Home Assistant get GENERIC.
+# Apps the bridge knows how to set up; any other app, ZHA and software outside Home Assistant get GENERIC.
 # OpenThread Border Router and Z-Wave JS are tested; Zigbee2MQTT follows its documentation.
 Z2M = {"label": "Zigbee2MQTT", "name": "zigbee", "host": "172.30.32.1", "address": "tcp://{listen}",
        "hint": "In the Zigbee2MQTT app's configuration, under serial, set port to tcp://{listen} and adapter to "
@@ -58,8 +64,26 @@ PRESETS = {
 }
 GENERIC = {"host": "172.30.32.1", "address": "socket://{listen}",
            "hint": "For ZHA: add the Zigbee Home Automation integration, choose to enter the serial port "
-                   "manually, pick your stick's radio type, and enter socket://{listen} as the serial device path. "
-                   "Other programs take socket://{listen} or tcp://{listen}, depending on the program."}
+                   "manually, pick your stick's radio type, and enter socket://{listen} as the serial device path.\n"
+                   "Other software takes socket://{listen} or tcp://{listen}, depending on the software."}
+# Standalone (no Supervisor): the services themselves. Saved as "service", which only tells this page
+# what to show; restarting a service (restart_app) needs the Supervisor.
+# Hints: one paragraph per line; `code`, and a line that is only `code` becomes a block with a Copy button.
+SERVICES = {
+    "openthread_border_router": {
+        "label": "OpenThread Border Router", "name": "thread", "baud": 460800, "address": "{listen}",
+        "hint": "otbr-agent needs a serial device. Run socat next to it, in the same container:\n"
+                "`socat -d tcp:{listen},forever,interval=10 pty,raw,echo=0,link=/tmp/ttyOTBR`\n"
+                "Then give otbr-agent this radio URL:\n"
+                "`spinel+hdlc+uart:///tmp/ttyOTBR?uart-baudrate=460800`"},
+    "zwave_js": {
+        "label": "Z-Wave JS UI", "name": "zwave", "baud": 115200, "address": "tcp://{listen}",
+        "hint": "In Z-Wave JS UI, under Settings → Z-Wave, set the serial port to tcp://{listen}."},
+    "zigbee2mqtt": {
+        "label": "Zigbee2MQTT", "name": "zigbee", "address": "tcp://{listen}",
+        "hint": "In Zigbee2MQTT's configuration.yaml, under serial, set port to tcp://{listen} and adapter to "
+                "your stick's type: ember (Silicon Labs), zstack (Texas Instruments) or deconz (ConBee)."},
+}
 
 # Telling devices apart by the names the box reports, for the app the wizard suggests.
 ZIGBEE = re.compile(r"zigbee|skyconnect|\bzbt-|conbee|slzb|zbdongle|smlight", re.I)
@@ -137,30 +161,52 @@ def is_zigbee(text, vidpid=""):
 
 
 def guess_app(d, installed):
-    """The app a device from the box's list is most likely for: an installed app's slug, "" for ZHA (no
-    app), or None for no guess. Products named after Zigbee or Z-Wave first, then the USB vendor."""
+    """The app (or, standalone, the service) a device from the box's list is most likely for: an installed
+    app's slug or a SERVICES key, "" for ZHA, or None for no guess. Products named after Zigbee or Z-Wave
+    first, then the USB vendor."""
     text = f"{d.get('manufacturer') or ''} {d.get('name') or ''}"
     if is_zigbee(text, d["vidpid"]):
-        order = ("45df7312_zigbee2mqtt", "45df7312_zigbee2mqtt_edge", "")
+        order = ("45df7312_zigbee2mqtt", "45df7312_zigbee2mqtt_edge", "zigbee2mqtt", "")
     elif ZWAVE.search(text) or d["vidpid"].startswith("10c4:"):   # a plain CP210x: Z-Wave is likelier
-        order = ("core_zwave_js",)
+        order = ("core_zwave_js", "zwave_js")
     elif d["vidpid"].startswith("303a:"):                          # Espressif: a Thread radio
-        order = ("core_openthread_border_router",)
+        order = ("core_openthread_border_router", "openthread_border_router")
     else:
         return None
     return next((s for s in order if s == "" or s in installed), None)
 
 
+def preset_for(d):
+    return PRESETS.get(d.get("restart_app") or "") or SERVICES.get(d.get("service") or "") or GENERIC
+
+
 def hint_for(d, key="hint"):
-    """What to set in the app that uses device d (key "hint"), or the address as that app takes it ("address")."""
-    return (PRESETS.get(d.get("restart_app") or "") or GENERIC)[key].format(listen=d.get("listen", ""))
+    """What to set in the app or service that uses device d (key "hint"), or the address as it takes it
+    ("address")."""
+    return preset_for(d)[key].format(listen=d.get("listen", ""))
+
+
+def local_name(host):
+    """Whether a Host header names this computer's loopback address: localhost, 127.x.x.x or [::1]."""
+    host = host.strip().lower()
+    if host.startswith("["):
+        host = host[1:].partition("]")[0]
+    else:
+        host = host.rpartition(":")[0] if host.count(":") == 1 else host
+    return host == "localhost" or host == "::1" or re.fullmatch(r"127(\.\d{1,3}){3}", host) is not None
 
 
 class WebUI:
+    """api: the Supervisor API (inside Home Assistant), or None: standalone. password: if set, every
+    request needs it (HTTP Basic, any user name). listen_host: standalone, the address new devices are
+    served on unless the user enters one."""
+
     def __init__(self, mgr, host, port, allowed=None, api=None, own_slug=None, login_check=check_login,
-                 port_check=port_free):
+                 port_check=port_free, password=None, listen_host="127.0.0.1"):
         self.mgr, self.host, self.port, self.allowed = mgr, host, port, allowed
         self.api, self.own_slug = api, own_slug
+        self.standalone = api is None
+        self.password, self.listen_host = password or None, listen_host
         self.login_check, self.port_check = login_check, port_check
         self.apps, self.apps_at = [], 0.0
         self.server = None
@@ -181,6 +227,13 @@ class WebUI:
                 return
             try:
                 method, path, headers, body = await self.read_request(reader)
+                if not self.authorized(headers):
+                    await asyncio.sleep(1)      # slows down guessing
+                    raise HttpError(401, "This page needs the password set in WEB_PASSWORD.")
+                if self.standalone and self.password is None and not local_name(headers.get("host", "")):
+                    # Without a password the page is served on 127.0.0.1 only; a request naming another
+                    # host there comes from a web page that rebound its own name to 127.0.0.1.
+                    raise HttpError(403, f"Open this page as http://127.0.0.1:{self.port}/, or set WEB_PASSWORD.")
                 ctype, data = await self.route(method, path, headers, body)
                 status = 200
             except HttpError as e:
@@ -191,13 +244,27 @@ class WebUI:
                 data = json.dumps({"error": f"{e.__class__.__name__}: {e}"}).encode()
             head = (f"HTTP/1.1 {status} {REASONS.get(status, 'Error')}\r\nContent-Type: {ctype}\r\n"
                     f"Content-Length: {len(data)}\r\nCache-Control: no-store\r\n"
-                    "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+                    + (f"WWW-Authenticate: {REALM}\r\n" if status == 401 else "")
+                    + "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
             writer.write(head.encode() + data)
             await writer.drain()
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, OSError, BadRequest):
             pass            # client gone, or not HTTP: just close
         finally:
             writer.close()
+
+    def authorized(self, headers):
+        """True without a password, or if the request carries it (HTTP Basic; the user name is ignored)."""
+        if self.password is None:
+            return True
+        kind, _, value = headers.get("authorization", "").partition(" ")
+        if kind.lower() != "basic":
+            return False
+        try:
+            given = base64.b64decode(value.strip(), validate=True).decode("utf-8").partition(":")[2]
+        except (ValueError, UnicodeDecodeError):
+            return False
+        return hmac.compare_digest(given.encode(), self.password.encode())
 
     @staticmethod
     async def read_request(reader):
@@ -249,8 +316,8 @@ class WebUI:
 
     # ---------- API ----------
     async def installed_apps(self):
-        if self.api is None:    # outside Home Assistant (development): offer the presets
-            return [{"slug": s, "name": p["label"], "state": "started"} for s, p in PRESETS.items()]
+        if self.standalone:     # no apps: offer the services
+            return [{"slug": s, "name": p["label"], "state": "started"} for s, p in SERVICES.items()]
         if time.monotonic() - self.apps_at > 60:
             try:
                 apps = await B.blocking(self.api.installed_apps)
@@ -263,17 +330,20 @@ class WebUI:
 
     async def api_state(self):
         apps = await self.installed_apps()
-        names = {s: p["label"] for s, p in PRESETS.items()} | {a["slug"]: a["name"] for a in apps}
+        names = ({s: p["label"] for s, p in (PRESETS | SERVICES).items()}
+                 | {a["slug"]: a["name"] for a in apps})
         devices = self.mgr.status()
         for d in devices:
-            d["app_name"] = names.get(d.get("restart_app") or "", d.get("restart_app") or "")
+            used_by = d.get("restart_app") or d.get("service") or ""
+            d["app_name"] = names.get(used_by, used_by)
             d["hint"] = hint_for(d)
             d["address"] = hint_for(d, "address")
         boxes = []
         for d in self.mgr.devices:
             if d.get("box") and d["box"] not in boxes:
                 boxes.append(d["box"])
-        return {"devices": devices, "boxes": boxes, "apps": apps, "presets": sorted(PRESETS)}
+        return {"devices": devices, "boxes": boxes, "apps": apps, "standalone": self.standalone,
+                "presets": sorted(SERVICES if self.standalone else PRESETS)}
 
     @staticmethod
     def box_arg(body):
@@ -310,9 +380,14 @@ class WebUI:
         if not re.match(r"^[0-9a-f]{4}:[0-9a-f]{4}$", vidpid):
             raise HttpError(400, "Choose a device.")
         app = body.get("app") or ""
-        if app and (not re.match(r"^[a-z0-9_]{1,64}$", app) or app == self.own_slug):
-            raise HttpError(400, "Choose the app from the list.")
-        preset = PRESETS.get(app) or GENERIC
+        if self.standalone:
+            if app and app not in SERVICES:
+                raise HttpError(400, "Choose the service from the list.")
+            preset = SERVICES.get(app) or GENERIC
+        else:
+            if app and (not re.match(r"^[a-z0-9_]{1,64}$", app) or app == self.own_slug):
+                raise HttpError(400, "Choose the app from the list.")
+            preset = PRESETS.get(app) or GENERIC
         taken = {d.get("name") for d in self.mgr.devices}
         name = (body.get("name") or "").strip()
         if not name:
@@ -324,8 +399,8 @@ class WebUI:
                 i += 1
         listen = (body.get("listen") or "").strip()
         if not listen:
-            # 172.30.32.1 exists only inside Home Assistant; outside, serve on localhost.
-            host = preset["host"] if self.api is not None else "127.0.0.1"
+            # 172.30.32.1 exists only inside Home Assistant; standalone, the configured address.
+            host = self.listen_host if self.standalone else preset["host"]
             used = {d.get("listen", "").rpartition(":")[2] for d in self.mgr.devices} | {str(self.port)}
             port = next((p for p in range(FIRST_PORT, FIRST_PORT + 200)
                          if str(p) not in used and self.port_check(host, p)), None)
@@ -336,7 +411,7 @@ class WebUI:
         if body.get("serial"):
             d["serial"] = str(body["serial"])
         if app:
-            d["restart_app"] = app
+            d["service" if self.standalone else "restart_app"] = app
         baud = body.get("baud") or preset.get("baud")
         if baud:
             try:
@@ -374,7 +449,8 @@ class WebUI:
                 raise HttpError(400, "Enter the login of a FRITZ!Box user for this box.")
             user, password = login
         d.update(username=user, password=password)
-        d = {k: d[k] for k in FIELDS if k in d}
+        # Inside Home Assistant only the schema's fields; standalone, the service too.
+        d = {k: d[k] for k in FIELDS + (("service",) if self.standalone else ()) if k in d}
         try:
             await self.mgr.add(d)
         except ValueError as e:
