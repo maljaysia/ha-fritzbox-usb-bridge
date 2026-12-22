@@ -6,7 +6,7 @@ Typical uses:
 
 - **Thread radio** (OpenThread RCP, for example an ESP32-C6) for the OpenThread Border Router app.
 - **Z-Wave stick** for the Z-Wave JS app.
-- **Zigbee stick** for ZHA or the Zigbee2MQTT app. Not tested with either yet; see "Zigbee sticks" below.
+- **Zigbee stick** for ZHA or the Zigbee2MQTT app. Tested with one stick so far, without paired devices; see "Zigbee sticks" below.
 
 The FRITZ!Box can be in the same network as Home Assistant or at another site, reached over a VPN.
 
@@ -146,7 +146,7 @@ Some sticks have their radio chip directly on USB, with no separate USB serial c
 
 ### Zigbee sticks
 
-**Not tested with ZHA or Zigbee2MQTT yet.** So far, only basic Z-Stack commands (`SYS_PING`, `SYS_VERSION`) have run through the bridge, with a Sonoff ZBDongle-P. The bridge recognizes the three common Zigbee stick protocols, and the setup below follows the documentation of ZHA and Zigbee2MQTT. If you try it, please report how it went.
+**Pairing devices is not tested yet.** So far, only a Sonoff ZBDongle-P (Z-Stack) has run through the bridge: Zigbee2MQTT and the ZHA library, both outside Home Assistant, formed a network with it and resumed it after a restart. The bridge recognizes the three common Zigbee stick protocols, and the setup below follows the documentation of ZHA and Zigbee2MQTT. If you try it, please report how it went.
 
 Which sticks can work:
 
