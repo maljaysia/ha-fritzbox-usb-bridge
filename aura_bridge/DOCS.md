@@ -6,7 +6,7 @@ Typical uses:
 
 - **Thread radio** (OpenThread RCP, for example an ESP32-C6) for the OpenThread Border Router app.
 - **Z-Wave stick** for the Z-Wave JS app.
-- **Zigbee stick** for ZHA or the Zigbee2MQTT app. Not tested yet; see "Zigbee sticks" below.
+- **Zigbee stick** for ZHA or the Zigbee2MQTT app. Not tested with either yet; see "Zigbee sticks" below.
 
 The FRITZ!Box can be in the same network as Home Assistant or at another site, reached over a VPN.
 
@@ -15,7 +15,8 @@ The FRITZ!Box can be in the same network as Home Assistant or at another site, r
 - **The device must use a supported USB serial chip.**
   - CDC-ACM: ESP32 USB-Serial/JTAG and nRF52840 boards, both tested as Thread radios. The ConBee II and many others should work too, but are **not tested yet**.
   - Silicon Labs CP210x: many Z-Wave and Zigbee sticks.
-  - FTDI (for example FT232R, FT230X, FT232H) and WCH CH340/CH341: supported, but **not tested yet** with real hardware.
+  - FTDI (for example FT232R, FT230X, FT232H): supported, but **not tested yet** with real hardware.
+  - WCH CH340/CH341: supported. The setup of a real CH340 works, but data transfer is **not tested yet**.
   - PL2303 chips are not supported.
 - **The FRITZ!Box offers each device to one computer at a time.** While this app uses a device, nothing else can. That includes the AVM Windows client.
 - **USB-Fernanschluss is not encrypted.** If the FRITZ!Box is at another site, run the traffic through a VPN, for example the FRITZ!Box WireGuard.
@@ -74,7 +75,7 @@ You don't need this section if you add devices in the web UI.
 | `restart_app` | no | The app that uses this device, for example `core_openthread_border_router` or `core_zwave_js`. If it crashed while the device was away, the bridge starts it again once the device is back. See "When the FRITZ!Box restarts" below. You find an app's name (its *slug*) in the address of its page in Home Assistant. |
 | `serial` | no | USB serial number. Set it to bind to exactly one device when several identical ones are plugged in. |
 | `username`, `password` | yes | The FRITZ!Box user from step 2 of the FRITZ!Box setup. |
-| `driver` | no | `auto` (default): `cdc-acm` if the device has a CDC data interface; otherwise `cp210x`, `ftdi` or `ch34x` for chips from Silicon Labs, FTDI or WCH; else `raw`. `raw` does no line setup. The `ftdi` and `ch34x` drivers are not tested yet with real hardware. |
+| `driver` | no | `auto` (default): `cdc-acm` if the device has a CDC data interface; otherwise `cp210x`, `ftdi` or `ch34x` for chips from Silicon Labs, FTDI or WCH; else `raw`. `raw` does no line setup. The `ftdi` driver is not tested yet with real hardware; for `ch34x`, only the setup of a real CH340 is. |
 | `baud` | no | Line speed. Default 115200, which suits Z-Wave and most Zigbee sticks behind a UART bridge such as the CP210x. A Thread radio behind a UART bridge usually needs 460800. Devices with native USB, like the ESP32 USB-Serial/JTAG and the ConBee II, ignore it. |
 | `lines` | no | DTR/RTS at session start. `auto` (default) sets them, as Linux does when a program opens the port. An nRF52840 dongle, for example, stays silent until DTR is set. The exception is the ESP32 USB-Serial/JTAG (USB vendor ID `303a`): there they are left alone, because the chip resets when they change. `on` and `off` force a state. |
 | `framing` | no | A passive check of the device's output, counted in the log. `auto` (default) recognizes the format from the first frames and logs `framing detected: …`. If no known format shows up in the first 64 KB, the check stays off. `hdlc` (Thread/Spinel), `zwave` (Z-Wave Serial API), `ezsp` (Zigbee, Silicon Labs EZSP/ASH), `znp` (Zigbee, Texas Instruments Z-Stack), `deconz` (Zigbee, ConBee/RaspBee) and `none` set it explicitly. |
@@ -145,13 +146,13 @@ Some sticks have their radio chip directly on USB, with no separate USB serial c
 
 ### Zigbee sticks
 
-**Not tested yet.** The bridge has not run with a Zigbee stick so far. It recognizes the three common Zigbee stick protocols, and the setup below follows the documentation of ZHA and Zigbee2MQTT. If you try it, please report how it went.
+**Not tested with ZHA or Zigbee2MQTT yet.** So far, only basic Z-Stack commands (`SYS_PING`, `SYS_VERSION`) have run through the bridge, with a Sonoff ZBDongle-P. The bridge recognizes the three common Zigbee stick protocols, and the setup below follows the documentation of ZHA and Zigbee2MQTT. If you try it, please report how it went.
 
 Which sticks can work:
 
 - **CP210x** (USB ID `10c4:ea60`): for example Home Assistant SkyConnect and Connect ZBT-1, Sonoff ZBDongle-P, and many others.
 - **CDC-ACM**: ConBee II (`1cf1:…`), and some sticks with a WCH CH9102 chip, such as the Sonoff ZBDongle-E. Whether a CH9102 stick works depends on how it reports itself over USB. If the log line `device layout:` starts with `raw` and the stick stays silent, it is not supported.
-- **FTDI**: the ConBee III and some other sticks. The bridge's FTDI driver is not tested yet either.
+- **FTDI**: the ConBee III and some other sticks. The bridge's FTDI driver is not tested yet with real hardware.
 - **Not supported**: sticks with a PL2303 chip.
 
 ```yaml

@@ -1,6 +1,6 @@
 # FRITZ!Box USB Bridge for Home Assistant
 
-Use USB serial devices that are plugged into a **FRITZ!Box** from **Home Assistant**. Examples are a Thread radio for the OpenThread Border Router app, or a Z-Wave stick for the Z-Wave JS app. Zigbee sticks for ZHA and Zigbee2MQTT are supported too, but not tested yet.
+Use USB serial devices that are plugged into a **FRITZ!Box** from **Home Assistant**. Examples are a Thread radio for the OpenThread Border Router app, or a Z-Wave stick for the Z-Wave JS app. Zigbee sticks are supported too, but not tested with ZHA or Zigbee2MQTT yet.
 
 ![The app's web UI with two devices: a Thread radio for the OpenThread Border Router and a Z-Wave stick for Z-Wave JS, both working](docs/web-ui.png)
 
@@ -29,7 +29,7 @@ The bridge speaks the protocol of the FRITZ!Box feature *USB-Fernanschluss* (USB
 | 7580 | 7.30 | Sonoff ZBDongle-P (CP2102N `10c4:ea60`, bulk `0x02`/`0x82`), Koenkk Z-Stack `2.7.1` (rev. `20230507`) | Tested in December 2026: 10/10 ZNP `SYS_PING` + `SYS_VERSION` cycles succeeded in 155.4 ms (~7.8 ms RTT), and `--framing auto` detected `Z-Stack ZNP`. Not yet tested with Zigbee2MQTT/ZHA pairing |
 | 7580 | 7.30 | WCH CH340 (`1a86:7523`, version `0x30`, ESP32-CAM-MB) | Init and session verified in December 2026 (`CH34x version 0x30, limited prescaler`, `bulk 0x02/0x82`, `BULK_IN` streaming). Payload loopback / bootlog test still pending |
 
-Other combinations will probably work, but nobody has checked them yet. That includes every Zigbee stick: the bridge recognizes their protocols (EZSP, Z-Stack, deCONZ), and the setup follows the ZHA and Zigbee2MQTT documentation, but it has not run with a real one. It also includes every device with an FTDI or CH340/CH341 chip: those drivers follow the Linux kernel's and pass tests against a simulated chip, but have not met a real one yet. Reports are welcome, whether it worked or not.
+Other combinations will probably work, but nobody has checked them yet. That includes Zigbee sticks in actual use: the bridge recognizes their protocols (EZSP, Z-Stack, deCONZ), and the setup follows the ZHA and Zigbee2MQTT documentation, but so far only basic Z-Stack commands have run with a real stick (see the table). It also includes every device with an FTDI chip: that driver follows the Linux kernel's and passes tests against a simulated chip, but has not met a real one yet. The CH340/CH341 driver has set up a real CH340, but a data transfer check is still missing. Reports are welcome, whether it worked or not.
 
 ## Installation
 
@@ -46,7 +46,7 @@ The app runs on 64-bit Home Assistant OS and Supervised installations (aarch64, 
 ## Limitations
 
 - **Supported devices.** Only USB serial devices that use bulk transfers with a CDC-ACM, Silicon Labs CP210x, FTDI or WCH CH340/CH341 chip. That covers ESP32 USB-Serial/JTAG, nRF52840 dongles, and many Z-Wave and Zigbee sticks.
-  - The FTDI and CH34x drivers are new and not tested yet with real hardware.
+  - The FTDI and CH34x drivers are new. FTDI is not tested yet with real hardware; for CH34x, only the setup of a real CH340 is.
   - PL2303 chips need a driver that the bridge does not have yet.
   - The FRITZ!Box does not offer USB storage, printers or audio this way.
 - **One computer per device.** The FRITZ!Box gives each device to one computer at a time, and the bridge serves one client app per device.

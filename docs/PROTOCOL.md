@@ -1,7 +1,7 @@
 # USB-Fernanschluss (AURA) protocol notes
 
 These notes describe the FRITZ!Box USB remote connection protocol as far as this bridge uses it.
-- **Where they come from:** they were gathered while writing an interoperable client, by testing against FRITZ!OS 8.25 (7530) and 8.51 (6660 Cable) and by studying how the box behaves.
+- **Where they come from:** they were gathered while writing an interoperable client, by testing against FRITZ!OS 7.30 (7580), 8.25 (7530) and 8.51 (6660 Cable) and by studying how the box behaves.
 - **What "untested" means:** behaviour the bridge relies on has been exercised on real boxes. Statements marked *(untested)* have not.
 
 AVM does not document this protocol. It can change with any FRITZ!OS update.
@@ -135,7 +135,7 @@ The maximum message size is 8292 bytes. The box closes the connection on longer 
      - SET_BAUD_RATE (`40 03`, divisor in wValue and wIndex), SET_FLOW_CTRL (`40 02`, none);
      - SET_MODEM_CTRL (`40 01`, `0x0303` = DTR and RTS on).
      - Every bulk IN packet starts with 2 status bytes (modem and line status), which the bridge strips.
-   - **CH340/CH341** (not tested on real hardware), like Linux `ch341`, with device-level requests:
+   - **CH340/CH341** (on real hardware, only the setup of a CH340 version `0x30` is tested, not the data transfer), like Linux `ch341`, with device-level requests:
      - READ_VERSION (`c0 5f`), SERIAL_INIT (`40 a1`);
      - READ_REG of the break register (`c0 95`): chips that stall it have a limited prescaler;
      - WRITE_REG (`40 9a`) of the prescaler and divisor registers (`0x1312`), and of the LCR (`0x2518`, `0xc3` = 8N1) on chip version 0x30 and later;
@@ -163,7 +163,7 @@ Seen in tests on FRITZ!OS 8.51:
   5. Then the device is offered again, free.
 
   The bridge does this at most once a minute, and only when the device is still bound to its own address (or held by another address for longer than `--steal-after`).
-- **FRITZ!OS 7.30 (tested on FRITZ!Box 7580).** AURA server `0.9.4` / protocol `1.01` and `login_sid.lua?version=2` (PBKDF2) work identically to 8.x, and data transfers run reliably over port 2066. However, `/api/v0/generic/aura` returns HTTP 404, so the web-API recovery above (and callers of `FritzWeb.get_aura()`) does not work on FRITZ!OS 7.30.
+- **FRITZ!OS 7.30 (tested on FRITZ!Box 7580).** AURA server `0.9.4` / protocol `1.01` and `login_sid.lua?version=2` (PBKDF2) work identically to 8.x, and data transfers run reliably over port 2066. However, `/api/v0/generic/aura` returns HTTP 404, so the web-API recovery above does not work on FRITZ!OS 7.30. The web UI's login check calls the same endpoint (`FritzWeb.get_aura()`), so according to the code it rejects a new login for such a box *(untested)*.
 - **Health checks must use SOAP.** TCP connections to port 2066 that send no HELLO stay parked on the box. Probing that port leaks connections.
 - **Keep IN requests posted.** With only a few BULK_IN requests posted, a device can fill its own buffer before the next request arrives. ESP-IDF's USB-Serial/JTAG driver, for example, drops output after about 50 ms without a host read. The bridge keeps 64 requests posted by default.
 - **DTR/RTS on an ESP32.** SET_CONTROL_LINE_STATE changes on an ESP32's USB-Serial/JTAG reset the chip; certain sequences even enter the ROM download mode. The bridge's `auto` setting leaves the lines alone on Espressif devices (USB vendor ID `303a`). Its `--control` port uses this to reset an ESP32 into the bootloader for flashing over the network.
