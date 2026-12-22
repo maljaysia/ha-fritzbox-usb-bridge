@@ -1113,7 +1113,11 @@ async def run_bridges(bridges):
             b.stop.set()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, stop_all)
+        try:
+            loop.add_signal_handler(sig, stop_all)
+        except NotImplementedError:
+            # Windows' ProactorEventLoop does not support add_signal_handler.
+            signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop_all))
     results = await asyncio.gather(*(b.run() for b in bridges), return_exceptions=True)
     for b, r in zip(bridges, results):
         if isinstance(r, BaseException):
