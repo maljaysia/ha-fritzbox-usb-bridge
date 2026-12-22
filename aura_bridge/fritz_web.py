@@ -52,6 +52,19 @@ def pbkdf2_sha256(password, salt, iterations, dklen=32):
     return out[:dklen]
 
 
+class ApiError(RuntimeError):
+    """An error the box reports in the body of an HTTP 200 answer; code and reason as in HTTPError."""
+
+    def __init__(self, code, reason):
+        super().__init__(f"HTTP {code} {reason}")
+        self.code, self.reason = code, reason
+
+
+def api_missing(e):
+    """Whether e (HTTPError or ApiError) means that this FRITZ!OS has no such API, as on 7.30."""
+    return getattr(e, "code", None) == 404
+
+
 class FritzWeb:
     def __init__(self, box, user, password, timeout=15):
         self.base = f"http://{box}"
@@ -100,7 +113,13 @@ class FritzWeb:
         )
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
             text = r.read().decode("utf-8", "replace")
-        return json.loads(text) if text.strip() else None
+        answer = json.loads(text) if text.strip() else None
+        # FRITZ!OS 7.30 answers JSON requests for an unknown resource with HTTP 200 and the 404 in the body.
+        if isinstance(answer, dict) and answer.get("errors"):
+            err = answer["errors"][0]
+            ext = err.get("extensions") or {}
+            raise ApiError(ext.get("httpStatusCode"), ext.get("code") or err.get("message"))
+        return answer
 
     def get_aura(self):
         return self.api("GET", "generic/aura")

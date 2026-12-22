@@ -62,6 +62,8 @@ CH_CLOCK = 48_000_000
 TAG_SETUP = 0xF000
 TAG_HEALTH = 0xE000
 TAG_CTRL = 0xD000
+NO_WEB_API = ("Its FRITZ!OS has no web API for switching USB-Fernanschluss off and on. If a device stays blocked "
+              "after a dropped connection, do that by hand in the FRITZ!Box web interface.")
 IN_ERR_WINDOW, IN_ERR_MAX = 10.0, 20   # bulk IN errors tolerated (e.g. across a chip reset) before failing
 TAG_IN_BASE, TAG_IN_SPAN = 0x4000, 0x4000
 TAG_OUT_BASE, TAG_OUT_SPAN = 0x0001, 0x3FFF
@@ -435,6 +437,7 @@ class Bridge:
         self.in_errors = []             # monotonic times of recent bulk IN errors
         self.waiting_for = None         # why we can't connect (logged once, then every 10 min), or None
         self.waiting_msg = None         # the same, as text for the web UI
+        self.no_web_api = False         # the box has no web API for the recovery (seen at the last attempt)
         self.waiting_since = self.waiting_logged = 0.0
         self.offered = None             # what the box reports for our device: name, manufacturer, serial
         self.ready_since = self.client_gone = 0.0
@@ -463,6 +466,10 @@ class Bridge:
             return False
 
     async def restart_aura(self, reason):
+        """Recover a hung service or a blocked device by switching USB-Fernanschluss off and on, at most once per
+        restart_min_interval. If the box has no API for that, say so in the log and the web UI."""
+        if self.no_web_api:             # session() cleared the text; show it during the wait too
+            self.waiting_msg = "The FRITZ!Box blocks this device, or its USB service hangs. " + NO_WEB_API
         wait = self.last_restart + self.a.restart_min_interval - time.monotonic()
         if wait > 0:
             self.log.warning("restart wanted (%s), rate limit: waiting %.0fs", reason, wait)
@@ -473,8 +480,17 @@ class Bridge:
         self.last_restart = time.monotonic()
         self.stats["restarts"] += 1
         t0 = time.monotonic()
-        ok = await blocking(fritz_web.restart_aura, self.a.box, self.user, self.password,
-                            self.handle or "65535", self.log.info)
+        try:
+            ok = await blocking(fritz_web.restart_aura, self.a.box, self.user, self.password,
+                                self.handle or "65535", self.log.info)
+        except (RuntimeError, OSError) as e:
+            if not fritz_web.api_missing(e):
+                raise
+            self.no_web_api = True
+            self.waiting_msg = "The FRITZ!Box blocks this device, or its USB service hangs. " + NO_WEB_API
+            self.log.error("no automatic recovery on box %s (%s). %s", self.a.box, e, NO_WEB_API)
+            return
+        self.no_web_api = False
         self.log.warning("restart %s after %.0fs", "done" if ok else "incomplete", time.monotonic() - t0)
 
     # ---------- data plane ----------

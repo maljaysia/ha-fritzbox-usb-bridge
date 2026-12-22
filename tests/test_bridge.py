@@ -349,7 +349,7 @@ class WebUIEndToEnd(unittest.TestCase):
             box = F.Box(argparse.Namespace(ip="127.0.0.1", profile="esp32c6", stall_req=None))
             await box.start()
             mgr = run.Manager({"devices": [], "verbose": False}, save=saved.append)
-            web = webui.WebUI(mgr, "127.0.0.1", free_port(), login_check=lambda *a: None,
+            web = webui.WebUI(mgr, "127.0.0.1", free_port(), login_check=lambda *a: (None, "No recovery here."),
                               port_check=lambda host, port: True)
             await web.start()
             try:
@@ -383,6 +383,7 @@ class WebUIEndToEnd(unittest.TestCase):
                                        dict(pick, listen=f"127.0.0.1:{port}", username="user", password="pw"))
                 self.assertEqual(st, 200, added)
                 self.assertNotIn("password", added["device"])
+                self.assertTrue(added["hint"].endswith("\nNo recovery here."), added["hint"])
                 self.assertEqual(saved[-1]["devices"][0]["password"], "pw")
                 self.assertEqual(saved[-1]["devices"][0]["service"], app)
                 self.assertNotIn("restart_app", saved[-1]["devices"][0])

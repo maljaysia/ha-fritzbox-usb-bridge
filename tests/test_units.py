@@ -22,6 +22,7 @@ import fake_aura_box as F  # noqa: E402
 import run  # noqa: E402
 import supervisor_api  # noqa: E402
 import webui  # noqa: E402
+import fritz_web  # noqa: E402
 
 logging.getLogger("aura-bridge").addHandler(logging.NullHandler())  # keep test output clean
 
@@ -605,6 +606,71 @@ class WebDefaults(unittest.TestCase):
         with urllib.error.HTTPError("u", 404, "Not Found", {}, None) as e:
             self.assertEqual(webui.why(e), "HTTP 404 Not Found")
         self.assertEqual(webui.why(RuntimeError("login failed (block time 4 s)")), "login failed (block time 4 s)")
+
+
+class MissingWebApi(unittest.TestCase):
+    """FRITZ!OS 7.30 has no /api/v0/generic/aura: it answers HTTP 200 with the 404 in the body."""
+    BODY = {"errors": [{"message": "Internal Server Error (ERR_NOT_FOUND)",
+                        "extensions": {"httpStatusCode": 404, "code": "Not Found"}}]}
+
+    def setUp(self):
+        self.seen, self.body = [], self.BODY
+        case = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                case.seen.append((self.command, self.path.split("?")[0]))
+                data = json.dumps(case.body).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            do_GET = do_PUT = answer
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.box = f"127.0.0.1:{srv.server_port}"
+
+        def login(web):
+            web.sid = "1" * 16
+        for p in (mock.patch.object(fritz_web.FritzWeb, "login", login),
+                  mock.patch.object(webui.Aura, "call", side_effect=RuntimeError("ConnectDevice: HTTP 500 714"))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_error_in_the_body_is_raised(self):
+        with self.assertRaises(fritz_web.ApiError) as cm:
+            fritz_web.FritzWeb(self.box, "u", "p").get_aura()
+        self.assertTrue(fritz_web.api_missing(cm.exception))
+        self.assertEqual(webui.why(cm.exception), "HTTP 404 Not Found")
+
+    def test_restart_stops_before_switching(self):
+        with self.assertRaises(fritz_web.ApiError):
+            fritz_web.restart_aura(self.box, "u", "p", log=lambda *a: None)
+        self.assertNotIn("PUT", [m for m, _ in self.seen])
+
+    def test_login_check(self):
+        self.assertEqual(webui.check_login(self.box, "u", "p"), (None, webui.NO_RECOVERY))
+        self.body = {"enabled": "1"}
+        self.assertEqual(webui.check_login(self.box, "u", "p"), (None, ""))
+        self.body = {"errors": [{"message": "no", "extensions": {"httpStatusCode": 403, "code": "Forbidden"}}]}
+        err, note = webui.check_login(self.box, "u", "p")
+        self.assertIn("HTTP 403 Forbidden", err)
+        self.assertEqual(note, "")
+
+    def test_bridge_tells_the_user(self):
+        bridge = B.Bridge(B.build_parser().parse_args(["--box", "127.0.0.1"]), ("user", "pw"))
+        bridge.a.box = self.box
+        with self.assertLogs(bridge.log, "ERROR") as logs:
+            asyncio.run(bridge.restart_aura("test"))
+        self.assertIn("no automatic recovery", logs.output[0])
+        self.assertIn("by hand", bridge.waiting_msg)
 
 
 class FakeManager:

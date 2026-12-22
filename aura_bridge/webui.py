@@ -137,30 +137,38 @@ class BadRequest(Exception):
     """Not an HTTP request we can answer: close the connection."""
 
 
+NO_RECOVERY = "Automatic recovery is not available on this FRITZ!Box. " + B.NO_WEB_API
+
+
 def check_login(box, user, password):
-    """Why this login can't be used for the bridge, or None. Checks AURA SOAP (connect) and the web API
-    (the automatic recovery); changes nothing."""
+    """(why this login can't be used for the bridge or None, a note for the user or ""). Checks AURA SOAP
+    (connect) and the web API (the automatic recovery); changes nothing."""
     try:
         Aura(box, (user, password), timeout=10).call("ConnectDevice", NewDeviceHandle="31337")
     except RuntimeError as e:
         if "HTTP 401" in str(e) or "HTTP 403" in str(e):
             return ("The FRITZ!Box refused the login. Check the username and the password, and that the user "
-                    "has the right “FRITZ!Box Einstellungen”.")
+                    "has the right “FRITZ!Box Einstellungen”."), ""
     except OSError as e:
-        return f"The FRITZ!Box did not answer ({why(e)})."
+        return f"The FRITZ!Box did not answer ({why(e)}).", ""
     web = fritz_web.FritzWeb(box, user, password)
     try:
         web.login()
-        web.get_aura()
+        try:
+            web.get_aura()
+        except (RuntimeError, OSError) as e:
+            if not fritz_web.api_missing(e):
+                raise
+            return None, NO_RECOVERY    # the login is fine, and the bridge works without the recovery
     except Exception as e:  # noqa: BLE001 - any failure means the recovery can't work
         return ("The login works for USB-Fernanschluss, but not for the FRITZ!Box web interface, which the "
-                f"automatic recovery needs ({why(e)}).")
+                f"automatic recovery needs ({why(e)})."), ""
     finally:
         try:
             web.logout()
         except Exception:  # noqa: BLE001
             pass
-    return None
+    return None, ""
 
 
 def port_free(host, port):
@@ -504,10 +512,11 @@ class WebUI:
     async def api_add(self, body):
         d = self.build(body)
         user, password = (body.get("username") or "").strip(), body.get("password") or ""
+        login_note = ""
         if user or password:
             if not (user and password):
                 raise HttpError(400, "Enter both the username and the password.")
-            err = await B.blocking(self.login_check, d["box"], user, password)
+            err, login_note = await B.blocking(self.login_check, d["box"], user, password)
             if err:
                 raise HttpError(400, err)
         else:
@@ -536,7 +545,7 @@ class WebUI:
             note = (f"\n{note} In the Extra Thread Border Routers app's Configuration tab, add it under radios "
                     f"with name `{r['name']}` and network_device `{r['network_device']}`.")
         shown = {k: v for k, v in d.items() if k != "password"}
-        return {"device": shown, "hint": self.hint(d) + note}
+        return {"device": shown, "hint": self.hint(d) + note + (f"\n{login_note}" if login_note else "")}
 
     async def api_remove(self, body):
         name = body.get("name") or ""

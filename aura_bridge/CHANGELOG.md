@@ -8,6 +8,7 @@
 - More than one Thread radio: the new **Extra Thread Border Routers** app in this repository runs one more border router for each extra radio, in the same Thread network. Choose it in the web UI, and the bridge adds the radio to that app's configuration and restarts the app; removing the device takes the radio out again. Once a device is set up for the OpenThread Border Router app, the web UI suggests the new app for the next Thread radio.
 - The web UI recognizes Nordic radios (USB vendor ID `1915`, for example nRF52840 dongles) as Thread radios.
 - Fixed: in the first minute after Home Assistant started, the web UI offered no apps to choose from.
+- Fixed: on a FRITZ!OS without the web API for USB-Fernanschluss (seen on 7.30), the automatic recovery reported that it had switched USB-Fernanschluss off and on, although nothing happened. The web UI now says when you add a device that there is no automatic recovery, and the bridge asks you to switch USB-Fernanschluss off and on by hand when that is needed.
 
 ## 1.0.0
 

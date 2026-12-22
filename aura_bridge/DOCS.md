@@ -231,6 +231,7 @@ To start other apps, the bridge needs the Supervisor role *manager*. That is why
 | `USB-Fernanschluss not answering … switched off, or the box is unreachable` in the log, or *No answer from USB-Fernanschluss* in the web UI | USB-Fernanschluss is off, or the IP address is wrong. Check that `http://<box>:49000/aura.xml` loads. |
 | `device … not offered by the box`, or the device is missing from the web UI's list | The device is not plugged in, *Andere (z. B. Scanner)* is off, or `vidpid`/`serial` don't match. The log line lists the devices the box does offer. |
 | *The login works for USB-Fernanschluss, but not for the FRITZ!Box web interface* | The user can connect devices, but the automatic recovery can't log in to the web interface. Check that the user may log in from the home network. |
+| *Automatic recovery is not available on this FRITZ!Box*, or `no automatic recovery on box …` in the log | This FRITZ!OS (7.30, for example) has no web API for USB-Fernanschluss. The bridge works, but if a device stays blocked after a dropped connection, switch USB-Fernanschluss off and on by hand. |
 | `ConnectDevice: HTTP 401` | Wrong username or password, or the user lacks *FRITZ!Box Einstellungen*. |
 | `cannot listen on 172.30.32.1:…` | The address is wrong for your installation. Use `127.0.0.1` and an app on the host network, or check the address of the `hassio` network interface. |
 | `restart_app …: HTTP 404 …; not watching it` | No app with that slug is installed. Check the name in the address of the app's page. |
