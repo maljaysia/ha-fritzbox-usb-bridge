@@ -163,6 +163,7 @@ Seen in tests on FRITZ!OS 8.51:
   5. Then the device is offered again, free.
 
   The bridge does this at most once a minute, and only when the device is still bound to its own address (or held by another address for longer than `--steal-after`).
+- **FRITZ!OS 7.30 (tested on FRITZ!Box 7580).** AURA server `0.9.4` / protocol `1.01` and `login_sid.lua?version=2` (PBKDF2) work identically to 8.x, and data transfers run reliably over port 2066. However, `/api/v0/generic/aura` returns HTTP 404, so the web-API recovery above (and callers of `FritzWeb.get_aura()`) does not work on FRITZ!OS 7.30.
 - **Health checks must use SOAP.** TCP connections to port 2066 that send no HELLO stay parked on the box. Probing that port leaks connections.
 - **Keep IN requests posted.** With only a few BULK_IN requests posted, a device can fill its own buffer before the next request arrives. ESP-IDF's USB-Serial/JTAG driver, for example, drops output after about 50 ms without a host read. The bridge keeps 64 requests posted by default.
 - **DTR/RTS on an ESP32.** SET_CONTROL_LINE_STATE changes on an ESP32's USB-Serial/JTAG reset the chip; certain sequences even enter the ROM download mode. The bridge's `auto` setting leaves the lines alone on Espressif devices (USB vendor ID `303a`). Its `--control` port uses this to reset an ESP32 into the bootloader for flashing over the network.
