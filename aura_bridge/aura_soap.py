@@ -17,6 +17,9 @@ import sys
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fritz_tls  # noqa: E402
+
 
 def escape(s):
     """XML text escape (HAOS's Python ships without the xml package)."""
@@ -44,15 +47,20 @@ def load_cred(path):
 
 
 class Aura:
-    def __init__(self, box, cred=None, timeout=10):
+    def __init__(self, box, cred=None, timeout=10, tls=False, tls_sha256="", tls_insecure=False):
+        self.box = box
         self.timeout = timeout
-        self.url = f"http://{box}:49000{CONTROL}"
+        scheme = "https" if tls else "http"
+        port = 49443 if tls else 49000
+        self.url = f"{scheme}://{box}:{port}{CONTROL}"
         handlers = []
         if cred:
             mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
             mgr.add_password(None, self.url, *cred)
             handlers.append(urllib.request.HTTPDigestAuthHandler(mgr))
-        self.opener = urllib.request.build_opener(*handlers)
+        self.opener = fritz_tls.build_opener(
+            tls=tls, tls_sha256=tls_sha256, tls_insecure=tls_insecure, extra_handlers=handlers
+        )
 
     def call(self, action, **args):
         body = "".join(f"<{k}>{escape(str(v))}</{k}>" for k, v in args.items())
@@ -84,19 +92,23 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--box", default="192.168.178.1", help="FRITZ!Box IPv4 address")
     ap.add_argument("--cred", default="-", help="file with one line user:password (mode 600), or - for stdin")
+    ap.add_argument("--tls", action="store_true", help="use HTTPS on port 49443 instead of HTTP on port 49000")
+    ap.add_argument("--tls-sha256", default="", help="pin the FRITZ!Box certificate SHA-256 fingerprint")
+    ap.add_argument("--tls-insecure", action="store_true", help="skip TLS certificate verification (testing only)")
     ap.add_argument("cmd", choices=["list", "connect", "disconnect"])
     ap.add_argument("handle", nargs="?")
     a = ap.parse_args()
 
+    tls_opts = dict(tls=a.tls, tls_sha256=a.tls_sha256, tls_insecure=a.tls_insecure)
     if a.cmd == "list":
-        aura = Aura(a.box)
+        aura = Aura(a.box, **tls_opts)
         print("version:", aura.call("GetVersion"))
         for d in aura.devices():
             print(d)
         return
     if not a.handle:
         ap.error("handle required")
-    aura = Aura(a.box, load_cred(a.cred))
+    aura = Aura(a.box, load_cred(a.cred), **tls_opts)
     action = "ConnectDevice" if a.cmd == "connect" else "DisconnectDevice"
     print(action, aura.call(action, NewDeviceHandle=a.handle))
     print(aura.call("GetDeviceByHandle", NewDeviceHandle=a.handle))

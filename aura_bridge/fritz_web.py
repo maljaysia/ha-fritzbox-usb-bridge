@@ -21,6 +21,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from aura_soap import Aura, load_cred  # noqa: E402
+import fritz_tls  # noqa: E402
 
 
 def pbkdf2_sha256(password, salt, iterations, dklen=32):
@@ -53,14 +54,16 @@ def pbkdf2_sha256(password, salt, iterations, dklen=32):
 
 
 class FritzWeb:
-    def __init__(self, box, user, password, timeout=15):
-        self.base = f"http://{box}"
+    def __init__(self, box, user, password, timeout=15, tls=False, tls_sha256="", tls_insecure=False):
+        scheme = "https" if tls else "http"
+        self.base = f"{scheme}://{box}"
         self.user, self.password = user, password
         self.timeout = timeout
         self.sid = None
+        self.opener = fritz_tls.build_opener(tls=tls, tls_sha256=tls_sha256, tls_insecure=tls_insecure)
 
     def _get(self, path):
-        with urllib.request.urlopen(self.base + path, timeout=self.timeout) as r:
+        with self.opener.open(self.base + path, timeout=self.timeout) as r:
             return r.read().decode("utf-8", "replace")
 
     def login(self):
@@ -73,7 +76,7 @@ class FritzWeb:
         h2 = pbkdf2_sha256(h1, bytes.fromhex(salt2), int(iter2))
         response = f"{salt2}${h2.hex()}"
         data = urllib.parse.urlencode({"username": self.user, "response": response}).encode()
-        with urllib.request.urlopen(self.base + "/login_sid.lua?version=2", data=data, timeout=self.timeout) as r:
+        with self.opener.open(self.base + "/login_sid.lua?version=2", data=data, timeout=self.timeout) as r:
             xml = r.read().decode("utf-8", "replace")
         sid = re.search(r"<SID>([0-9a-f]+)</SID>", xml).group(1)
         if set(sid) == {"0"}:
@@ -98,7 +101,7 @@ class FritzWeb:
             data=None if body is None else json.dumps(body).encode(),
             headers={"AUTHORIZATION": f"AVM-SID {self.sid}", "Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+        with self.opener.open(req, timeout=self.timeout) as r:
             text = r.read().decode("utf-8", "replace")
         return json.loads(text) if text.strip() else None
 
@@ -160,11 +163,14 @@ def main():
     ap.add_argument("--box", default="192.168.178.1", help="FRITZ!Box IPv4 address")
     ap.add_argument("--cred", default="-", help="file with one line user:password (mode 600), or - for stdin")
     ap.add_argument("--handle", default="65535")
+    ap.add_argument("--tls", action="store_true", help="use HTTPS on port 443 instead of HTTP on port 80")
+    ap.add_argument("--tls-sha256", default="", help="pin the FRITZ!Box certificate SHA-256 fingerprint")
+    ap.add_argument("--tls-insecure", action="store_true", help="skip TLS certificate verification (testing only)")
     ap.add_argument("cmd", choices=["get", "restart"])
     a = ap.parse_args()
     user, pw = load_cred(a.cred)
     if a.cmd == "get":
-        web = FritzWeb(a.box, user, pw)
+        web = FritzWeb(a.box, user, pw, tls=a.tls, tls_sha256=a.tls_sha256, tls_insecure=a.tls_insecure)
         try:
             print(json.dumps(web.get_aura(), indent=1))
         finally:

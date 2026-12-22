@@ -2,12 +2,14 @@
 """Offline unit tests: descriptor parsing, endpoint layout, Z-Wave and HDLC framing, app restarts."""
 import asyncio
 import contextlib
+import hashlib
 import http.server
 import json
 import logging
 import os
 import random
 import socketserver
+import ssl
 import sys
 import tempfile
 import threading
@@ -18,7 +20,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import aura_bridge as B  # noqa: E402
 import aura_proto as P  # noqa: E402
+import aura_soap  # noqa: E402
 import fake_aura_box as F  # noqa: E402
+import fritz_tls  # noqa: E402
+import fritz_web  # noqa: E402
 import run  # noqa: E402
 import supervisor_api  # noqa: E402
 import webui  # noqa: E402
@@ -764,6 +769,36 @@ class ExtraApp(unittest.TestCase):
             await asyncio.gather(*ui.tasks)
         asyncio.run(go())
         self.assertEqual(api.calls, ["state", "restart"])
+
+
+class FritzTls(unittest.TestCase):
+    def test_normalize_fingerprint(self):
+        raw = "2F:3E:11:BA" + ":00" * 28
+        expected = "2f3e11ba" + "00" * 28
+        self.assertEqual(fritz_tls.normalize_fingerprint(raw), expected)
+        with self.assertRaises(ValueError):
+            fritz_tls.normalize_fingerprint("not-a-sha256")
+
+    def test_verify_peer_fingerprint(self):
+        der = b"fake-der-certificate"
+        expected = hashlib.sha256(der).hexdigest()
+        sock = mock.Mock()
+        sock.getpeercert.return_value = der
+        self.assertEqual(fritz_tls.verify_peer_fingerprint(sock, expected), expected)
+        with self.assertRaises(ssl.SSLCertVerificationError):
+            fritz_tls.verify_peer_fingerprint(sock, "0" * 64)
+
+    def test_endpoints_switch_to_tls(self):
+        self.assertEqual(aura_soap.Aura("192.0.2.1").url, "http://192.0.2.1:49000/upnp/control/aura")
+        self.assertEqual(
+            aura_soap.Aura("192.0.2.1", tls=True, tls_sha256="a" * 64).url,
+            "https://192.0.2.1:49443/upnp/control/aura",
+        )
+        self.assertEqual(fritz_web.FritzWeb("192.0.2.1", "u", "p").base, "http://192.0.2.1")
+        self.assertEqual(
+            fritz_web.FritzWeb("192.0.2.1", "u", "p", tls=True, tls_sha256="a" * 64).base,
+            "https://192.0.2.1",
+        )
 
 
 if __name__ == "__main__":
