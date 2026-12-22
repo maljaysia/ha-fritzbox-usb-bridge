@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import http.server
+import io
 import json
 import logging
 import os
@@ -12,12 +13,14 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "aura_bridge"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import aura_bridge as B  # noqa: E402
 import aura_proto as P  # noqa: E402
+import aura_soap  # noqa: E402
 import fake_aura_box as F  # noqa: E402
 import run  # noqa: E402
 import supervisor_api  # noqa: E402
@@ -764,6 +767,29 @@ class ExtraApp(unittest.TestCase):
             await asyncio.gather(*ui.tasks)
         asyncio.run(go())
         self.assertEqual(api.calls, ["state", "restart"])
+
+
+class AuraSoap(unittest.TestCase):
+    def _soap_500_invalid_action(self):
+        body = b"<errorCode>401</errorCode><errorDescription>Invalid Action</errorDescription>"
+        return urllib.error.HTTPError("http://box:49000/upnp/control/aura", 500, "Internal Server Error", {}, io.BytesIO(body))
+
+    def test_disabled_aura_gives_clear_error(self):
+        aura = aura_soap.Aura("192.0.2.1")
+        with mock.patch.object(aura.opener, "open", side_effect=self._soap_500_invalid_action()), \
+             mock.patch.object(aura, "desc_available", return_value=False):
+            with self.assertRaises(RuntimeError) as cm:
+                aura.call("GetVersion")
+        self.assertIn("USB-Fernanschluss is disabled", str(cm.exception))
+        self.assertIn("/aura.xml returned 404", str(cm.exception))
+
+    def test_other_invalid_action_keeps_http_error(self):
+        aura = aura_soap.Aura("192.0.2.1")
+        with mock.patch.object(aura.opener, "open", side_effect=self._soap_500_invalid_action()), \
+             mock.patch.object(aura, "desc_available", return_value=True):
+            with self.assertRaises(RuntimeError) as cm:
+                aura.call("GetVersion")
+        self.assertEqual(str(cm.exception), "GetVersion: HTTP 500 {'errorCode': '401', 'errorDescription': 'Invalid Action'}")
 
 
 if __name__ == "__main__":

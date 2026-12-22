@@ -45,6 +45,7 @@ def load_cred(path):
 
 class Aura:
     def __init__(self, box, cred=None, timeout=10):
+        self.box = box
         self.timeout = timeout
         self.url = f"http://{box}:49000{CONTROL}"
         handlers = []
@@ -53,6 +54,19 @@ class Aura:
             mgr.add_password(None, self.url, *cred)
             handlers.append(urllib.request.HTTPDigestAuthHandler(mgr))
         self.opener = urllib.request.build_opener(*handlers)
+
+    def desc_available(self):
+        """Check whether /aura.xml is served; a 404 means USB-Fernanschluss is turned off."""
+        url = f"http://{self.box}:49000/aura.xml"
+        try:
+            with urllib.request.urlopen(url, timeout=min(self.timeout, 5)) as r:
+                return r.status == 200
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return False
+            return None
+        except OSError:
+            return None
 
     def call(self, action, **args):
         body = "".join(f"<{k}>{escape(str(v))}</{k}>" for k, v in args.items())
@@ -72,6 +86,10 @@ class Aura:
         except urllib.error.HTTPError as e:
             xml = e.read().decode("utf-8", "replace")
             err = dict(re.findall(r"<(errorCode|errorDescription)>([^<]*)<", xml))
+            if e.code == 500 and err.get("errorCode") == "401" and self.desc_available() is False:
+                raise RuntimeError(
+                    f"{action}: USB-Fernanschluss is disabled on {self.box} (/aura.xml returned 404)"
+                ) from None
             raise RuntimeError(f"{action}: HTTP {e.code} {err or ''}") from None
         return dict(re.findall(r"<(New[A-Za-z]+)>([^<]*)<", xml))
 
@@ -88,18 +106,21 @@ def main():
     ap.add_argument("handle", nargs="?")
     a = ap.parse_args()
 
-    if a.cmd == "list":
-        aura = Aura(a.box)
-        print("version:", aura.call("GetVersion"))
-        for d in aura.devices():
-            print(d)
-        return
-    if not a.handle:
-        ap.error("handle required")
-    aura = Aura(a.box, load_cred(a.cred))
-    action = "ConnectDevice" if a.cmd == "connect" else "DisconnectDevice"
-    print(action, aura.call(action, NewDeviceHandle=a.handle))
-    print(aura.call("GetDeviceByHandle", NewDeviceHandle=a.handle))
+    try:
+        if a.cmd == "list":
+            aura = Aura(a.box)
+            print("version:", aura.call("GetVersion"))
+            for d in aura.devices():
+                print(d)
+            return
+        if not a.handle:
+            ap.error("handle required")
+        aura = Aura(a.box, load_cred(a.cred))
+        action = "ConnectDevice" if a.cmd == "connect" else "DisconnectDevice"
+        print(action, aura.call(action, NewDeviceHandle=a.handle))
+        print(aura.call("GetDeviceByHandle", NewDeviceHandle=a.handle))
+    except (RuntimeError, OSError) as e:
+        sys.exit(f"error: {e}")
 
 
 if __name__ == "__main__":
