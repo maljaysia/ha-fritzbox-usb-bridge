@@ -22,7 +22,6 @@ import json
 import logging
 import os
 import re
-import signal
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -229,9 +228,7 @@ async def amain(options, path, web_addr, password=None, listen_host="127.0.0.1")
         web = None
 
     stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, stop.set)
+    B.on_stop_signal(stop.set)
     await stop.wait()
     if web is not None:
         web.close()

@@ -1104,20 +1104,24 @@ def daemonize(logfile):
     os.dup2(fd, 2)
 
 
+def on_stop_signal(callback):
+    """Call callback in the running loop on SIGTERM or SIGINT (Ctrl+C)."""
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, callback)
+        except NotImplementedError:
+            # Windows' ProactorEventLoop does not support add_signal_handler.
+            signal.signal(sig, lambda *_: loop.call_soon_threadsafe(callback))
+
+
 async def run_bridges(bridges):
     """Run several bridges in one process; SIGTERM/SIGINT stop all of them cleanly."""
-    loop = asyncio.get_running_loop()
-
     def stop_all():
         for b in bridges:
             b.stop.set()
 
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        try:
-            loop.add_signal_handler(sig, stop_all)
-        except NotImplementedError:
-            # Windows' ProactorEventLoop does not support add_signal_handler.
-            signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop_all))
+    on_stop_signal(stop_all)
     results = await asyncio.gather(*(b.run() for b in bridges), return_exceptions=True)
     for b, r in zip(bridges, results):
         if isinstance(r, BaseException):

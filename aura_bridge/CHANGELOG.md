@@ -7,6 +7,9 @@
 - When two devices are set up for the same app, their cards say so: the OpenThread Border Router, Z-Wave JS and Zigbee2MQTT apps each use one device at a time.
 - More than one Thread radio: the new **Extra Thread Border Routers** app in this repository runs one more border router for each extra radio, in the same Thread network. Choose it in the web UI, and the bridge adds the radio to that app's configuration and restarts the app; removing the device takes the radio out again. Once a device is set up for the OpenThread Border Router app, the web UI suggests the new app for the next Thread radio.
 - The web UI recognizes Nordic radios (USB vendor ID `1915`, for example nRF52840 dongles) as Thread radios.
+- Tested with a FRITZ!Box 7580 (FRITZ!OS 7.30) and a Sonoff ZBDongle-P, using Zigbee2MQTT and the ZHA library outside Home Assistant. Pairing a device is not tested yet.
+- When USB-Fernanschluss is switched off on the FRITZ!Box, the error message says so.
+- Fixed: the bridge did not start on Windows, neither with the web UI nor on its own.
 - Fixed: in the first minute after Home Assistant started, the web UI offered no apps to choose from.
 
 ## 1.0.0
